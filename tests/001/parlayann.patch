@@ -1,0 +1,855 @@
+diff --git a/algorithms/bench/neighborsTime.C b/algorithms/bench/neighborsTime.C
+index 8a6346b..038c600 100644
+--- a/algorithms/bench/neighborsTime.C
++++ b/algorithms/bench/neighborsTime.C
+@@ -124,6 +124,19 @@ int main(int argc, char* argv[]) {
+   // this integer represents the number of random edges to start with for
+   // inserting in a single batch per round
+   int single_batch = P.getOptionIntValue("-single_batch", 0);
++  int order_mode = P.getOptionIntValue("-order_mode", 0);
++  int hybrid_k = P.getOptionIntValue("-hybrid_k", 0);
++  bool medoid_start = P.getOption("-medoid_start");
++  int round_seed = P.getOptionIntValue("-round_seed", 1000);
++  int probe_q = P.getOptionIntValue("-probe_q", 16);
++  int warm_start = P.getOptionIntValue("-warm_start", 1);
++  int round_factor = P.getOptionIntValue("-round_factor", 10);
++  long early_R = P.getOptionIntValue("-early_R", 0);
++  long early_L = P.getOptionIntValue("-early_L", 0);
++  double early_alpha = P.getOptionDoubleValue("-early_alpha", 1.0);
++  bool hybrid_pass2_only = P.getOption("-hybrid_pass2_only");
++  bool hybrid_rand_anchors = P.getOption("-hybrid_rand_anchors");
++  int hybrid_pool = P.getOptionIntValue("-hybrid_pool", 0);
+     
+   std::string df = std::string(dfc);
+   std::string tp = std::string(vectype);
+@@ -153,6 +166,19 @@ int main(int argc, char* argv[]) {
+                                is_early_stop, esr,
+                                rtype, radius, graph_stats,
+                                prefix_size);
++  BP.order_mode = order_mode;
++  BP.hybrid_k_ang = hybrid_k;
++  BP.medoid_start = medoid_start;
++  BP.round_seed = round_seed;
++  BP.probe_q = probe_q;
++  BP.warm_start = warm_start;
++  BP.round_factor = round_factor;
++  BP.early_R = early_R;
++  BP.early_L = early_L;
++  BP.early_alpha = early_alpha;
++  BP.hybrid_pass2_only = hybrid_pass2_only;
++  BP.hybrid_rand_anchors = hybrid_rand_anchors;
++  BP.hybrid_pool = hybrid_pool;
+   long maxDeg = BP.max_degree();
+ 
+   if((tp != "uint8") && (tp != "int8") && (tp != "float")){
+diff --git a/algorithms/utils/euclidian_point.h b/algorithms/utils/euclidian_point.h
+index fc5b0b6..2bdf0fa 100644
+--- a/algorithms/utils/euclidian_point.h
++++ b/algorithms/utils/euclidian_point.h
+@@ -80,13 +80,32 @@ inline float euclidian_distance(const int8_t *p, const int8_t *q, unsigned d) {
+   return (float)result;
+ }
+ 
+-float euclidian_distance(const float *p, const float *q, unsigned d) {
+-  // efanna2e::DistanceL2 distfunc;
+-  // return distfunc.compare(p, q, d);
+-  float result = 0.0;
+-  for (int i = 0; i < d; i++)
+-    result += (q[i] - p[i]) * (q[i] - p[i]);
+-  return (float)result;
++inline float euclidian_distance(const float *p, const float *q, unsigned d) {
++  float result = 0.0f;
++  unsigned i = 0;
++#if defined(__AVX2__) && defined(__FMA__)
++  __m256 sum0 = _mm256_setzero_ps();
++  __m256 sum1 = _mm256_setzero_ps();
++  for (; i + 16 <= d; i += 16) {
++    __m256 diff0 = _mm256_sub_ps(_mm256_loadu_ps(p + i), _mm256_loadu_ps(q + i));
++    __m256 diff1 = _mm256_sub_ps(_mm256_loadu_ps(p + i + 8), _mm256_loadu_ps(q + i + 8));
++    sum0 = _mm256_fmadd_ps(diff0, diff0, sum0);
++    sum1 = _mm256_fmadd_ps(diff1, diff1, sum1);
++  }
++  __m256 sum = _mm256_add_ps(sum0, sum1);
++  for (; i + 8 <= d; i += 8) {
++    __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(p + i), _mm256_loadu_ps(q + i));
++    sum = _mm256_fmadd_ps(diff, diff, sum);
++  }
++  float buf[8] __attribute__((aligned(32)));
++  _mm256_store_ps(buf, sum);
++  result = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
++#endif
++  for (; i < d; i++) {
++    float diff = q[i] - p[i];
++    result += diff * diff;
++  }
++  return result;
+ }
+ 
+ template<typename T_, long range=(1l << sizeof(T_)*8) - 1>
+diff --git a/algorithms/utils/types.h b/algorithms/utils/types.h
+index 4c60918..020fa3b 100644
+--- a/algorithms/utils/types.h
++++ b/algorithms/utils/types.h
+@@ -179,6 +179,19 @@ struct BuildParams{
+   rangeQueryType range_query_type = None;
+   double radius; // for radius search
+   int prefix_size = 0;
++  int order_mode = 0;        // 0=random, 1=c2f divisive, 2=1-round farthest-first, 3=multi-round farthest-first
++  int hybrid_k_ang = 0;      // 0 = stock robustPrune, >0 = PrunerHybrid with k_ang angular anchors
++  bool medoid_start = false; // true = exact global medoid start_point with stock random order
++  int round_seed = 1000;     // initial random core size for order_mode 2/3
++  int probe_q = 16;          // beam width used to probe uninserted points in order_mode 2/3
++  int warm_start = 1;        // 0=global start_point, 1={warm_start[x]}, 2={warm_start[x], start_point}
++  int round_factor = 10;     // geometric growth factor per round for order_mode 3
++  long early_R = 0;          // 0 = use R; >0 = sparser degree cap for Pass 1 / early rounds
++  long early_L = 0;          // 0 = use L; >0 = smaller beam width for Pass 1 / early rounds
++  double early_alpha = 1.0;  // pruning alpha for Pass 1 / early rounds
++  bool hybrid_pass2_only = false;   // true = use PrunerHybrid only on the final pass
++  bool hybrid_rand_anchors = false; // true = ablation using k_ang random candidates instead of angular k-center
++  int hybrid_pool = 0;              // 0 = all candidates; >0 = restrict angular k-center to closest hybrid_pool
+ 
+   std::string alg_type;
+ 
+diff --git a/algorithms/vamana/index.h b/algorithms/vamana/index.h
+index fc736f1..f287b72 100644
+--- a/algorithms/vamana/index.h
++++ b/algorithms/vamana/index.h
+@@ -25,6 +25,11 @@
+ #include <math.h>
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <numeric>
++#include <queue>
+ #include <random>
+ #include <set>
+ 
+@@ -62,7 +67,11 @@ struct knn_index {
+   //of directly replacing the out_nbh of p
+   std::pair<parlay::sequence<indexType>, long>
+   robustPrune(indexType p, parlay::sequence<pid>& cand,
+-              GraphI &G, PR &Points, double alpha, bool add = true) {
++              GraphI &G, PR &Points, double alpha, bool add = true, long R_lim = -1, bool allow_hybrid = true) {
++    if (allow_hybrid && BP.hybrid_k_ang > 0) {
++      return robustPruneHybrid(p, cand, G, Points, alpha, add, R_lim);
++    }
++    size_t R_use = (R_lim > 0) ? static_cast<size_t>(R_lim) : static_cast<size_t>(BP.R);
+     // add out neighbors of p to the candidate set.
+     size_t out_size = G[p].size();
+     std::vector<pid> candidates;
+@@ -88,11 +97,11 @@ struct knn_index {
+     candidates = std::vector(candidates.begin(), new_end);
+ 
+     std::vector<indexType> new_nbhs;
+-    new_nbhs.reserve(BP.R);
++    new_nbhs.reserve(R_use);
+ 
+     size_t candidate_idx = 0;
+ 
+-    while (new_nbhs.size() < BP.R && candidate_idx < candidates.size()) {
++    while (new_nbhs.size() < R_use && candidate_idx < candidates.size()) {
+       // Don't need to do modifications.
+       int p_star = candidates[candidate_idx].first;
+       candidate_idx++;
+@@ -123,7 +132,7 @@ struct knn_index {
+   //that do not come with precomputed distances
+   std::pair<parlay::sequence<indexType>, long>
+   robustPrune(indexType p, parlay::sequence<indexType> candidates,
+-              GraphI &G, PR &Points, double alpha, bool add = true){
++              GraphI &G, PR &Points, double alpha, bool add = true, long R_lim = -1, bool allow_hybrid = true){
+ 
+     parlay::sequence<pid> cc;
+     long distance_comps = 0;
+@@ -132,7 +141,7 @@ struct knn_index {
+       distance_comps++;
+       cc.push_back(std::make_pair(candidates[i], Points[candidates[i]].distance(Points[p])));
+     }
+-    auto [ngh_seq, dc] = robustPrune(p, cc, G, Points, alpha, add);
++    auto [ngh_seq, dc] = robustPrune(p, cc, G, Points, alpha, add, R_lim, allow_hybrid);
+     return std::pair(ngh_seq, dc + distance_comps);
+   }
+ 
+@@ -145,14 +154,585 @@ struct knn_index {
+       if (a.count(ngh[i]) == 0) candidates.push_back(ngh[i]);
+   }
+ 
++  std::pair<parlay::sequence<indexType>, long>
++  robustPruneHybrid(indexType p, parlay::sequence<pid>& cand,
++                    GraphI &G, PR &Points, double alpha, bool add = true, long R_lim = -1) {
++    size_t out_size = G[p].size();
++    std::vector<pid> candidates;
++    candidates.reserve(cand.size() + (add ? out_size : 0));
++    long distance_comps = 0;
++    for (auto x : cand) candidates.push_back(x);
++
++    if (add) {
++      for (size_t i = 0; i < out_size; i++) {
++        distance_comps++;
++        candidates.push_back(std::make_pair(G[p][i], Points[G[p][i]].distance(Points[p])));
++      }
++    }
++
++    auto less = [&](const pid& a, const pid& b) {
++      return a.second < b.second || (a.second == b.second && a.first < b.first);
++    };
++    std::sort(candidates.begin(), candidates.end(), less);
++
++    auto new_end = std::unique(candidates.begin(), candidates.end(),
++                               [](const pid& x, const pid& y) { return x.first == y.first; });
++    candidates.erase(new_end, candidates.end());
++    candidates.erase(
++        std::remove_if(candidates.begin(), candidates.end(),
++                       [&](const pid& x) { return x.first == p; }),
++        candidates.end());
++
++    size_t m = candidates.size();
++    if (m == 0) {
++      return std::pair(parlay::sequence<indexType>(), distance_comps);
++    }
++
++    size_t R_use = (R_lim > 0) ? static_cast<size_t>(R_lim) : static_cast<size_t>(BP.R);
++    size_t k_ang = std::min<size_t>({static_cast<size_t>(BP.hybrid_k_ang),
++                                     R_use,
++                                     m});
++    std::vector<float> rad(m);
++    for (size_t i = 0; i < m; i++) {
++      rad[i] = std::sqrt(std::max(0.0f, static_cast<float>(candidates[i].second)));
++    }
++
++    std::vector<indexType> new_nbhs;
++    new_nbhs.reserve(R_use);
++    std::vector<uint8_t> pruned(m, 0);
++
++    if (k_ang > 0) {
++      size_t pool_m = (BP.hybrid_pool > 0)
++        ? std::min<size_t>(m, static_cast<size_t>(BP.hybrid_pool))
++        : m;
++      size_t k_sel = std::min(k_ang, pool_m);
++
++      if (BP.hybrid_rand_anchors) {
++        std::vector<size_t> pool_idx(pool_m);
++        std::iota(pool_idx.begin(), pool_idx.end(), 0);
++        std::mt19937 rng(static_cast<uint32_t>(p) * 2654435761u + 17u);
++        for (size_t c = 0; c < k_sel; c++) {
++          std::uniform_int_distribution<size_t> dis(c, pool_m - 1);
++          std::swap(pool_idx[c], pool_idx[dis(rng)]);
++          size_t idx = pool_idx[c];
++          if (!pruned[idx]) {
++            new_nbhs.push_back(candidates[idx].first);
++            pruned[idx] = 1;
++          }
++        }
++      } else {
++        std::vector<size_t> centers;
++        centers.reserve(k_sel);
++        std::vector<float> min_ang(pool_m, std::numeric_limits<float>::infinity());
++        std::vector<size_t> nearest_center(pool_m, 0);
++
++        auto angle_dist = [&](size_t a, size_t b) -> float {
++          if (a == b) return 0.0f;
++          float denom = 2.0f * rad[a] * rad[b];
++          if (denom <= 1e-12f) return 1.0f;
++          distance_comps++;
++          float d2_ab = static_cast<float>(Points[candidates[a].first].distance(Points[candidates[b].first]));
++          float cos_theta = (static_cast<float>(candidates[a].second) +
++                             static_cast<float>(candidates[b].second) - d2_ab) / denom;
++          if (cos_theta > 1.0f) cos_theta = 1.0f;
++          if (cos_theta < -1.0f) cos_theta = -1.0f;
++          return 1.0f - cos_theta;
++        };
++
++        // Gonzalez angular k-center starting from candidates[0] (closest to p)
++        centers.push_back(0);
++        min_ang[0] = 0.0f;
++        nearest_center[0] = 0;
++        for (size_t i = 1; i < pool_m; i++) {
++          min_ang[i] = angle_dist(0, i);
++          nearest_center[i] = 0;
++        }
++
++        for (size_t c = 1; c < k_sel; c++) {
++          size_t far_idx = 0;
++          float max_d = -1.0f;
++          for (size_t i = 0; i < pool_m; i++) {
++            if (min_ang[i] > max_d) {
++              max_d = min_ang[i];
++              far_idx = i;
++            }
++          }
++          centers.push_back(far_idx);
++          min_ang[far_idx] = 0.0f;
++          nearest_center[far_idx] = c;
++          for (size_t i = 0; i < pool_m; i++) {
++            if (i == far_idx) continue;
++            float d = angle_dist(far_idx, i);
++            if (d < min_ang[i]) {
++              min_ang[i] = d;
++              nearest_center[i] = c;
++            }
++          }
++        }
++
++        // Candidates are sorted by distance to p, so smallest index in each cluster is closest to p
++        std::vector<size_t> best_cand(k_sel, pool_m);
++        for (size_t i = 0; i < pool_m; i++) {
++          size_t c = nearest_center[i];
++          if (best_cand[c] == pool_m) {
++            best_cand[c] = i;
++          }
++        }
++        for (size_t c = 0; c < k_sel; c++) {
++          size_t idx = best_cand[c];
++          if (idx < pool_m && !pruned[idx]) {
++            new_nbhs.push_back(candidates[idx].first);
++            pruned[idx] = 1;
++          }
++        }
++      }
++    }
++
++    size_t candidate_idx = 0;
++    while (new_nbhs.size() < R_use && candidate_idx < m) {
++      if (pruned[candidate_idx]) {
++        candidate_idx++;
++        continue;
++      }
++      indexType p_star = candidates[candidate_idx].first;
++      candidate_idx++;
++      new_nbhs.push_back(p_star);
++
++      for (size_t i = candidate_idx; i < m; i++) {
++        if (!pruned[i]) {
++          distance_comps++;
++          distanceType dist_starprime = Points[p_star].distance(Points[candidates[i].first]);
++          distanceType dist_pprime = candidates[i].second;
++          if (alpha * dist_starprime <= dist_pprime) {
++            pruned[i] = 1;
++          }
++        }
++      }
++    }
++
++    return std::pair(parlay::to_sequence(new_nbhs), distance_comps);
++  }
++
+   void set_start(){start_point = 0;}
+ 
++  indexType compute_medoid(PR &Points) {
++    size_t n = Points.size();
++    int dims = Points.get_dims();
++    if (n == 0) return 0;
++    std::vector<double> mean(dims, 0.0);
++    for (size_t i = 0; i < n; i++) {
++      for (int j = 0; j < dims; j++) {
++        mean[j] += static_cast<double>(Points[i][j]);
++      }
++    }
++    double inv_n = 1.0 / static_cast<double>(n);
++    for (int j = 0; j < dims; j++) {
++      mean[j] *= inv_n;
++    }
++    indexType best_id = 0;
++    double best_d2 = std::numeric_limits<double>::infinity();
++    for (size_t i = 0; i < n; i++) {
++      double d2 = 0.0;
++      for (int j = 0; j < dims; j++) {
++        double diff = static_cast<double>(Points[i][j]) - mean[j];
++        d2 += diff * diff;
++      }
++      if (d2 < best_d2) {
++        best_d2 = d2;
++        best_id = static_cast<indexType>(i);
++      }
++    }
++    return best_id;
++  }
++
++  parlay::sequence<indexType> compute_c2f_order(PR &Points, indexType medoid) {
++    parlay::internal::timer t_ord("Ordering");
++    size_t n = Points.size();
++    parlay::sequence<indexType> order;
++    order.reserve(n);
++    if (n == 0) return order;
++    order.push_back(medoid);
++    if (n == 1) return order;
++
++    struct Item {
++      indexType id;
++      float d_rep;
++    };
++    struct Cluster {
++      size_t lo;
++      size_t hi;
++      size_t far_pos;
++      indexType rep;
++      float radius;
++      int stale;
++      bool operator<(const Cluster& o) const { return radius < o.radius; }
++    };
++
++    std::vector<Item> items;
++    items.reserve(n - 1);
++    size_t root_far = 0;
++    float root_rad = -1.0f;
++    for (size_t i = 0; i < n; i++) {
++      indexType id = static_cast<indexType>(i);
++      if (id == medoid) continue;
++      float d = static_cast<float>(Points[id].distance(Points[medoid]));
++      if (d > root_rad) {
++        root_rad = d;
++        root_far = items.size();
++      }
++      items.push_back({id, d});
++    }
++
++    std::vector<float> d_far(n);
++    std::vector<Item> buf(n);
++    std::vector<uint8_t> side(n);
++    std::vector<size_t> perm_idx(n);
++
++    std::priority_queue<Cluster> pq;
++    pq.push({0, items.size(), root_far, medoid, root_rad, 0});
++
++    while (!pq.empty()) {
++      Cluster C = pq.top();
++      pq.pop();
++      if (C.lo >= C.hi) continue;
++
++      indexType far_id = items[C.far_pos].id;
++      order.push_back(far_id);
++      std::swap(items[C.far_pos], items[C.hi - 1]);
++      size_t new_hi = C.hi - 1;
++      if (C.lo == new_hi) continue;
++
++      size_t m = new_hi - C.lo;
++      if (m == 1) {
++        order.push_back(items[C.lo].id);
++        continue;
++      }
++
++      size_t c2_cnt = 0;
++      for (size_t k = 0; k < m; k++) {
++        float df = static_cast<float>(Points[items[C.lo + k].id].distance(Points[far_id]));
++        d_far[k] = df;
++        if (df < items[C.lo + k].d_rep) c2_cnt++;
++      }
++
++      int next_stale = 0;
++      if (c2_cnt > 0 && c2_cnt < m && (std::min(c2_cnt, m - c2_cnt) >= m / 10 || C.stale == 0)) {
++        for (size_t k = 0; k < m; k++) {
++          side[k] = (d_far[k] < items[C.lo + k].d_rep) ? 1 : 0;
++        }
++        next_stale = (std::min(c2_cnt, m - c2_cnt) < m / 10) ? (C.stale + 1) : 0;
++      } else {
++        for (size_t k = 0; k < m; k++) perm_idx[k] = k;
++        size_t half = m / 2;
++        std::nth_element(
++            perm_idx.begin(), perm_idx.begin() + half, perm_idx.begin() + m,
++            [&](size_t a, size_t b) {
++              return (d_far[a] - items[C.lo + a].d_rep) < (d_far[b] - items[C.lo + b].d_rep);
++            });
++        std::fill(side.begin(), side.begin() + m, 0);
++        for (size_t t = 0; t < half; t++) {
++          side[perm_idx[t]] = 1;
++        }
++        next_stale = 0;
++      }
++
++      size_t c1_len = 0;
++      size_t c2_len = 0;
++      for (size_t k = 0; k < m; k++) {
++        if (side[k] == 0) c1_len++;
++        else c2_len++;
++      }
++
++      size_t w1 = 0;
++      size_t w2 = c1_len;
++      for (size_t k = 0; k < m; k++) {
++        if (side[k] == 0) {
++          buf[w1++] = items[C.lo + k];
++        } else {
++          buf[w2++] = {items[C.lo + k].id, d_far[k]};
++        }
++      }
++      for (size_t k = 0; k < m; k++) {
++        items[C.lo + k] = buf[k];
++      }
++
++      size_t mid = C.lo + c1_len;
++      if (mid > C.lo) {
++        size_t far1_pos = C.lo;
++        float rad1 = -1.0f;
++        for (size_t pos = C.lo; pos < mid; pos++) {
++          if (items[pos].d_rep > rad1) {
++            rad1 = items[pos].d_rep;
++            far1_pos = pos;
++          }
++        }
++        pq.push({C.lo, mid, far1_pos, C.rep, rad1, next_stale});
++      }
++      if (new_hi > mid) {
++        size_t far2_pos = mid;
++        float rad2 = -1.0f;
++        for (size_t pos = mid; pos < new_hi; pos++) {
++          if (items[pos].d_rep > rad2) {
++            rad2 = items[pos].d_rep;
++            far2_pos = pos;
++          }
++        }
++        pq.push({mid, new_hi, far2_pos, far_id, rad2, 0});
++      }
++    }
++
++    if (order.size() != n) {
++      std::cout << "ERROR: compute_c2f_order produced " << order.size()
++                << " != " << n << " points" << std::endl;
++      abort();
++    }
++    std::cout << "Ordering time: " << t_ord.next_time() << " seconds" << std::endl;
++    return order;
++  }
++
++  void batch_insert_with_starts(const parlay::sequence<indexType> &inserts,
++                                const std::vector<indexType> &warm_starts,
++                                GraphI &G, PR &Points, QPR &QPoints,
++                                stats<indexType> &BuildStats, double alpha,
++                                size_t already_inserted, double base = 2,
++                                double max_fraction = .02, bool print = true,
++                                long R_lim = -1, long L_lim = -1, bool allow_hybrid = true) {
++    size_t n = G.size();
++    size_t m = inserts.size();
++    if (m == 0) return;
++    size_t R_use = (R_lim > 0) ? static_cast<size_t>(R_lim) : static_cast<size_t>(BP.R);
++    long L_use = (L_lim > 0) ? L_lim : BP.L;
++    size_t max_batch_size = std::min(static_cast<size_t>(max_fraction * static_cast<float>(n)),
++                                     1000000ul);
++    if (max_batch_size == 0) max_batch_size = n;
++
++    size_t cur_batch = std::min(std::max<size_t>(1, already_inserted), max_batch_size);
++    size_t floor = 0;
++    float frac = static_cast<float>(already_inserted) / static_cast<float>(std::max<size_t>(1, n));
++    float progress_inc = .1f;
++
++    while (floor < m) {
++      size_t ceiling = std::min(floor + cur_batch, m);
++      parlay::sequence<parlay::sequence<indexType>> new_out_(ceiling - floor);
++
++      parlay::parallel_for(floor, ceiling, [&](size_t i) {
++        size_t index = inserts[i];
++        parlay::sequence<indexType> starting_points;
++        indexType ws = warm_starts[index];
++        if (BP.warm_start == 0) {
++          starting_points = {start_point};
++        } else if (BP.warm_start == 1 || ws == start_point) {
++          starting_points = {ws};
++        } else {
++          starting_points = {ws, start_point};
++        }
++        QueryParams QP(0, L_use, (long)Points.size(), (long)G.max_degree(),
++                       BP.rerank_factor, BP.batch_factor);
++        bool use_filtering = (Points.params.num_bytes() != QPoints.params.num_bytes());
++        auto r = filtered_beam_search(G,
++                                      Points[index],
++                                      Points,
++                                      QPoints[index],
++                                      QPoints,
++                                      starting_points,
++                                      QP,
++                                      use_filtering);
++        auto visited = r.first.second;
++        BuildStats.increment_dist(index, r.second);
++        BuildStats.increment_visited(index, visited.size());
++
++        long rp_distance_comps;
++        std::tie(new_out_[i - floor], rp_distance_comps) = robustPrune(index, visited, G, Points, alpha, true, R_use);
++        BuildStats.increment_dist(index, rp_distance_comps);
++      });
++
++      parlay::parallel_for(floor, ceiling, [&](size_t i) {
++        G[inserts[i]].update_neighbors(new_out_[i - floor]);
++      });
++
++      auto flattened = parlay::delayed::flatten(parlay::tabulate(ceiling - floor, [&](size_t i) {
++        indexType index = inserts[i + floor];
++        return parlay::delayed::map(new_out_[i], [=](indexType ngh) {
++          return std::pair(ngh, index);
++        });
++      }));
++      auto grouped_by = parlay::group_by_key(parlay::delayed::to_sequence(flattened));
++
++      parlay::parallel_for(0, grouped_by.size(), [&](size_t j) {
++        auto &[index, candidates] = grouped_by[j];
++        size_t newsize = candidates.size() + G[index].size();
++        if (newsize <= R_use) {
++          add_neighbors_without_repeats(G[index], candidates);
++          G[index].update_neighbors(candidates);
++        } else {
++          auto [new_out_2_, distance_comps] = robustPrune(index, std::move(candidates), G, Points, alpha, true, R_use, allow_hybrid);
++          G[index].update_neighbors(new_out_2_);
++          BuildStats.increment_dist(index, distance_comps);
++        }
++      });
++
++      if (print) {
++        float new_frac = static_cast<float>(already_inserted + ceiling) / static_cast<float>(std::max<size_t>(1, n));
++        while (frac + progress_inc <= new_frac + 1e-6f) {
++          frac += progress_inc;
++          std::cout << "Pass " << 100 * frac << "% complete" << std::endl;
++        }
++      }
++
++      floor = ceiling;
++      cur_batch = std::min(static_cast<size_t>(cur_batch * base), max_batch_size);
++    }
++  }
++
++  void build_rounds(GraphI &G, PR &Points, QPR &QPoints,
++                    stats<indexType> &BuildStats, double pass_alpha, bool multi_round) {
++    size_t n = Points.size();
++    if (n == 0) return;
++
++    std::vector<indexType> rest;
++    rest.reserve(n > 0 ? n - 1 : 0);
++    for (size_t i = 0; i < n; i++) {
++      indexType id = static_cast<indexType>(i);
++      if (id != start_point) rest.push_back(id);
++    }
++    std::mt19937 rng(42);
++    std::shuffle(rest.begin(), rest.end(), rng);
++
++    size_t seed_sz = std::min<size_t>(n, std::max<size_t>(1, BP.round_seed));
++    parlay::sequence<indexType> seed_inserts(seed_sz);
++    seed_inserts[0] = start_point;
++    for (size_t i = 1; i < seed_sz; i++) {
++      seed_inserts[i] = rest[i - 1];
++    }
++
++    std::vector<indexType> rem(rest.begin() + (seed_sz - 1), rest.end());
++    long eR = (BP.early_R > 0) ? BP.early_R : BP.R;
++    long eL = (BP.early_L > 0) ? BP.early_L : BP.L;
++    double eAlpha = (BP.early_R > 0 || BP.early_L > 0) ? BP.early_alpha : pass_alpha;
++    batch_insert(seed_inserts, G, Points, QPoints, BuildStats, eAlpha, false, 2, .02, false, eR, eL);
++
++    std::vector<indexType> warm_starts(n, start_point);
++    size_t inserted = seed_sz;
++    size_t factor = static_cast<size_t>(std::max(2, BP.round_factor));
++    size_t target = multi_round ? std::min<size_t>(n, seed_sz * factor) : n;
++
++    double total_probe_sort_time = 0.0;
++    long total_probe_cmps = 0;
++
++    while (!rem.empty()) {
++      parlay::internal::timer t_ps("ProbeSort");
++      size_t rsz = rem.size();
++      std::vector<std::pair<float, indexType>> scored(rsz);
++      std::vector<long> probe_cmps(rsz, 0);
++      bool use_filtering = (Points.params.num_bytes() != QPoints.params.num_bytes());
++
++      parlay::parallel_for(0, rsz, [&](size_t i) {
++        indexType idx = rem[i];
++        parlay::sequence<indexType> sp = {warm_starts[idx]};
++        QueryParams QP(0, BP.probe_q, (long)Points.size(), (long)G.max_degree(),
++                       BP.rerank_factor, BP.batch_factor);
++        auto r = filtered_beam_search(G,
++                                      Points[idx],
++                                      Points,
++                                      QPoints[idx],
++                                      QPoints,
++                                      sp,
++                                      QP,
++                                      use_filtering);
++        auto best = r.first.first[0];
++        warm_starts[idx] = best.first;
++        scored[i] = {static_cast<float>(best.second), idx};
++        probe_cmps[i] = static_cast<long>(r.second);
++        BuildStats.increment_dist(idx, r.second);
++      });
++
++      for (size_t i = 0; i < rsz; i++) total_probe_cmps += probe_cmps[i];
++      std::sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) {
++        return a.first > b.first || (a.first == b.first && a.second < b.second);
++      });
++      total_probe_sort_time += t_ps.next_time();
++
++      size_t take = std::min<size_t>(rsz, target - inserted);
++      parlay::sequence<indexType> batch_ids(take);
++      for (size_t i = 0; i < take; i++) {
++        batch_ids[i] = scored[i].second;
++      }
++
++      bool do_print = (!multi_round || target == n);
++      bool is_early_round = (multi_round && target < n);
++      long rR = is_early_round ? eR : BP.R;
++      long rL = is_early_round ? eL : BP.L;
++      double rAlpha = is_early_round ? eAlpha : pass_alpha;
++      batch_insert_with_starts(batch_ids, warm_starts, G, Points, QPoints, BuildStats,
++                               rAlpha, inserted, 2, .02, do_print, rR, rL);
++      inserted += take;
++
++      std::vector<indexType> next_rem;
++      next_rem.reserve(rsz - take);
++      for (size_t i = take; i < rsz; i++) {
++        next_rem.push_back(scored[i].second);
++      }
++      rem.swap(next_rem);
++      target = multi_round ? std::min<size_t>(n, target * factor) : n;
++    }
++
++    std::cout << "Ordering time: " << total_probe_sort_time << " seconds" << std::endl;
++    std::cout << "Probe total dist cmps: " << total_probe_cmps << std::endl;
++  }
++
+   void build_index(GraphI &G, PR &Points, QPR &QPoints,
+                    stats<indexType> &BuildStats, bool sort_neighbors = true){
+     std::cout << "Building graph..." << std::endl;
+-    set_start();
+-    parlay::sequence<indexType> inserts = parlay::tabulate(Points.size(), [&] (size_t i){
+-      return static_cast<indexType>(i);});
++    if (BP.order_mode == 2 || BP.order_mode == 3) {
++      start_point = compute_medoid(Points);
++      std::cout << "Using medoid start_point = " << start_point
++                << ", round_mode = " << BP.order_mode
++                << ", round_seed = " << BP.round_seed
++                << ", probe_q = " << BP.probe_q
++                << ", warm_start = " << BP.warm_start
++                << ", round_factor = " << BP.round_factor
++                << ", hybrid_k_ang = " << BP.hybrid_k_ang
++                << ", number of passes = " << BP.num_passes << std::endl;
++      for (int i = 0; i < BP.num_passes; i++) {
++        double pass_alpha = (i == BP.num_passes - 1) ? BP.alpha : 1.0;
++        if (i == 0) {
++          build_rounds(G, Points, QPoints, BuildStats, pass_alpha, BP.order_mode == 3);
++        } else {
++          parlay::sequence<indexType> inserts = parlay::tabulate(Points.size(), [&](size_t j) {
++            return static_cast<indexType>(j);
++          });
++          batch_insert(inserts, G, Points, QPoints, BuildStats, pass_alpha, true, 2, .02);
++        }
++      }
++      if (sort_neighbors) {
++        parlay::parallel_for(0, G.size(), [&](long i) {
++          auto less = [&](indexType j, indexType k) {
++            return Points[i].distance(Points[j]) < Points[i].distance(Points[k]);
++          };
++          G[i].sort(less);
++        });
++      }
++      return;
++    }
++    parlay::sequence<indexType> inserts;
++    bool rand_ord = true;
++    if (BP.order_mode == 1) {
++      start_point = compute_medoid(Points);
++      std::cout << "Using medoid start_point = " << start_point << " with coarse-to-fine ordering" << std::endl;
++      inserts = compute_c2f_order(Points, start_point);
++      rand_ord = false;
++    } else if (BP.medoid_start) {
++      start_point = compute_medoid(Points);
++      std::cout << "Using medoid start_point = " << start_point << " with random ordering" << std::endl;
++      inserts = parlay::tabulate(Points.size(), [&] (size_t i){
++        return static_cast<indexType>(i);});
++      rand_ord = true;
++    } else {
++      set_start();
++      inserts = parlay::tabulate(Points.size(), [&] (size_t i){
++        return static_cast<indexType>(i);});
++      rand_ord = true;
++    }
+     if (BP.single_batch != 0) {
+       int degree = BP.single_batch;
+       std::cout << "Using single batch per round with " << degree << " random start edges" << std::endl;
+@@ -169,12 +749,23 @@ struct knn_index {
+     }
+ 
+     // last pass uses alpha
+-    std::cout << "number of passes = " << BP.num_passes << std::endl;
++    std::cout << "number of passes = " << BP.num_passes
++              << ", hybrid_k_ang = " << BP.hybrid_k_ang
++              << ", order_mode = " << BP.order_mode
++              << ", early_R = " << BP.early_R
++              << ", early_L = " << BP.early_L
++              << ", hybrid_pass2_only = " << BP.hybrid_pass2_only
++              << ", hybrid_rand_anchors = " << BP.hybrid_rand_anchors
++              << ", hybrid_pool = " << BP.hybrid_pool << std::endl;
+     for (int i=0; i < BP.num_passes; i++) {
++      bool allow_hybrid = !(BP.hybrid_pass2_only && i < BP.num_passes - 1);
+       if (i == BP.num_passes - 1)
+-        batch_insert(inserts, G, Points, QPoints, BuildStats, BP.alpha, true, 2, .02);
+-      else
+-        batch_insert(inserts, G, Points, QPoints, BuildStats, 1.0, true, 2, .02);
++        batch_insert(inserts, G, Points, QPoints, BuildStats, BP.alpha, rand_ord, 2, .02, true, BP.R, BP.L, allow_hybrid);
++      else {
++        long eR = (BP.early_R > 0) ? BP.early_R : BP.R;
++        long eL = (BP.early_L > 0) ? BP.early_L : BP.L;
++        batch_insert(inserts, G, Points, QPoints, BuildStats, BP.early_alpha, rand_ord, 2, .02, true, eR, eL, allow_hybrid);
++      }
+     }
+ 
+     if (sort_neighbors) {
+@@ -189,7 +780,10 @@ struct knn_index {
+                     GraphI &G, PR &Points, QPR &QPoints,
+                     stats<indexType> &BuildStats, double alpha,
+                     bool random_order = false, double base = 2,
+-                    double max_fraction = .02, bool print=true) {
++                    double max_fraction = .02, bool print=true,
++                    long R_lim = -1, long L_lim = -1, bool allow_hybrid = true) {
++    size_t R_use = (R_lim > 0) ? static_cast<size_t>(R_lim) : static_cast<size_t>(BP.R);
++    long L_use = (L_lim > 0) ? L_lim : BP.L;
+     for(int p : inserts){
+       if(p < 0 || p > (int) G.size()){
+         std::cout << "ERROR: invalid point "
+@@ -248,7 +842,7 @@ struct knn_index {
+         size_t index = shuffled_inserts[i];
+         indexType sp = BP.single_batch ? i : start_point;
+         parlay::sequence<indexType> starting_points = {sp};
+-        QueryParams QP(0, BP.L, (long) Points.size(), (long) G.max_degree(),
++        QueryParams QP(0, L_use, (long) Points.size(), (long) G.max_degree(),
+                        BP.rerank_factor, BP.batch_factor);
+         bool use_filtering = (Points.params.num_bytes() != QPoints.params.num_bytes());
+         auto r = filtered_beam_search(G,
+@@ -264,7 +858,7 @@ struct knn_index {
+         BuildStats.increment_visited(index, visited.size());
+ 
+         long rp_distance_comps;
+-        std::tie(new_out_[i-floor], rp_distance_comps) = robustPrune(index, visited, G, Points, alpha);
++        std::tie(new_out_[i-floor], rp_distance_comps) = robustPrune(index, visited, G, Points, alpha, true, R_use, allow_hybrid);
+         BuildStats.increment_dist(index, rp_distance_comps);
+       });
+ 
+@@ -292,11 +886,11 @@ struct knn_index {
+       parlay::parallel_for(0, grouped_by.size(), [&](size_t j) {
+         auto &[index, candidates] = grouped_by[j];
+ 	size_t newsize = candidates.size() + G[index].size();
+-        if (newsize <= BP.R) {
++        if (newsize <= R_use) {
+ 	  add_neighbors_without_repeats(G[index], candidates);
+ 	  G[index].update_neighbors(candidates);
+         } else {
+-          auto [new_out_2_, distance_comps] = robustPrune(index, std::move(candidates), G, Points, alpha);
++          auto [new_out_2_, distance_comps] = robustPrune(index, std::move(candidates), G, Points, alpha, true, R_use, allow_hybrid);
+ 	  G[index].update_neighbors(new_out_2_);
+           BuildStats.increment_dist(index, distance_comps);
+         }
+diff --git a/algorithms/vamana/neighbors.h b/algorithms/vamana/neighbors.h
+index 9f82a39..33ecae9 100644
+--- a/algorithms/vamana/neighbors.h
++++ b/algorithms/vamana/neighbors.h
+@@ -57,7 +57,7 @@ void ANN_Quantized(Graph<indexType> &G, long k, BuildParams &BP,
+     start_point = 0;
+   } else{
+     I.build_index(G, Q_Points, QQ_Points, BuildStats);
+-    start_point = 0; // I.get_start();
++    start_point = I.get_start();
+     idx_time = t.next_time();
+   }
+   if (BP.graph_stats)
+@@ -75,6 +75,7 @@ void ANN_Quantized(Graph<indexType> &G, long k, BuildParams &BP,
+   
+   long build_num_distances = parlay::reduce(parlay::map(BuildStats.distances,
+                                                         [] (auto x) {return (long) x;}));
++  std::cout << "Build total dist cmps: " << build_num_distances << std::endl;
+ 
+   if(Query_Points.size() != 0) {
+     search_and_parse(G_, G,

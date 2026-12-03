@@ -1,0 +1,513 @@
+diff --git a/diskann-inmem/examples/prog_bench.rs b/diskann-inmem/examples/prog_bench.rs
+new file mode 100644
+index 0000000..9d3e159
+--- /dev/null
++++ b/diskann-inmem/examples/prog_bench.rs
+@@ -0,0 +1,403 @@
++use std::{
++    fs::File,
++    io::{BufReader, BufWriter, Read, Write},
++    num::NonZeroUsize,
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Instant,
++};
++
++use diskann::{
++    graph::{
++        DiskANNIndex, StartPointStrategy, config as dgc,
++        glue::{InsertStrategy, PruneAccessor, PruneStrategy},
++        search::Knn,
++    },
++    neighbor::Neighbor,
++    provider::DataProvider,
++};
++use diskann_inmem::{Context, Provider, Strategy, num, repr};
++use diskann_utils::views::rowmajor::{self, Matrix};
++use diskann_vector::distance::Metric;
++
++#[derive(Clone, Copy)]
++struct PassSpec {
++    r: usize,
++    l: usize,
++    alpha: f32,
++}
++
++struct Args {
++    base: String,
++    query: String,
++    gt: String,
++    pass_schedule: Vec<PassSpec>,
++    threads: usize,
++    seed: u64,
++    search_ls: Vec<usize>,
++    out_csv: String,
++}
++
++fn parse_args() -> Args {
++    let mut base = String::new();
++    let mut query = String::new();
++    let mut gt = String::new();
++    let mut schedule_str = String::new();
++    let mut threads = 1usize;
++    let mut seed = 1u64;
++    let mut search_ls = Vec::new();
++    let mut out_csv = String::new();
++
++    let argv: Vec<String> = std::env::args().collect();
++    let mut i = 1;
++    while i < argv.len() {
++        let key = argv[i].as_str();
++        i += 1;
++        let val = argv.get(i).unwrap_or_else(|| panic!("Missing value for {key}"));
++        i += 1;
++        match key {
++            "--base" => base = val.clone(),
++            "--query" => query = val.clone(),
++            "--gt" => gt = val.clone(),
++            "--pass_schedule" => schedule_str = val.clone(),
++            "--threads" => threads = val.parse().expect("invalid --threads"),
++            "--seed" => seed = val.parse().expect("invalid --seed"),
++            "--search_ls" => {
++                search_ls = val
++                    .split(',')
++                    .map(|s| s.trim().parse::<usize>().expect("invalid L"))
++                    .collect();
++            }
++            "--out_csv" => out_csv = val.clone(),
++            _ => panic!("Unknown argument: {key}"),
++        }
++    }
++
++    let pass_schedule = schedule_str
++        .split(',')
++        .map(|part| {
++            let nums: Vec<&str> = part.trim().split(':').collect();
++            assert_eq!(nums.len(), 3, "Expected R:L:alpha, got {part}");
++            PassSpec {
++                r: nums[0].parse().expect("invalid R"),
++                l: nums[1].parse().expect("invalid L"),
++                alpha: nums[2].parse().expect("invalid alpha"),
++            }
++        })
++        .collect();
++
++    Args {
++        base,
++        query,
++        gt,
++        pass_schedule,
++        threads,
++        seed,
++        search_ls,
++        out_csv,
++    }
++}
++
++fn load_fbin(path: &str) -> rowmajor::Owned<f32> {
++    let mut r = BufReader::new(File::open(path).expect("open fbin"));
++    let mut hdr = [0u8; 8];
++    r.read_exact(&mut hdr).expect("read fbin header");
++    let n = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
++    let d = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
++    let mut raw = vec![0u8; n * d * 4];
++    r.read_exact(&mut raw).expect("read fbin body");
++    let data: Vec<f32> = raw
++        .chunks_exact(4)
++        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
++        .collect();
++    rowmajor::Owned::try_from_data(data.into_boxed_slice(), n, d).expect("matrix")
++}
++
++fn load_ibin(path: &str) -> (usize, usize, Vec<u32>) {
++    let mut r = BufReader::new(File::open(path).expect("open ibin"));
++    let mut hdr = [0u8; 8];
++    r.read_exact(&mut hdr).expect("read ibin header");
++    let nq = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
++    let k = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
++    let mut raw = vec![0u8; nq * k * 4];
++    r.read_exact(&mut raw).expect("read ibin body");
++    let ids = raw
++        .chunks_exact(4)
++        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
++        .collect();
++    (nq, k, ids)
++}
++
++fn shuffled_order(n: usize, seed: u64) -> Vec<usize> {
++    let mut order: Vec<usize> = (0..n).collect();
++    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
++    for i in (1..n).rev() {
++        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
++        let mut z = state;
++        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++        z ^= z >> 31;
++        let j = (z as usize) % (i + 1);
++        order.swap(i, j);
++    }
++    order
++}
++
++fn max_deg_with_slack(r: usize) -> usize {
++    ((r as f64) * 1.3).ceil() as usize
++}
++
++fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
++    a.iter().zip(b.iter()).map(|(&x, &y)| (x - y) * (x - y)).sum()
++}
++
++fn main() {
++    let args = parse_args();
++    let base = Arc::new(load_fbin(&args.base));
++    let query = Arc::new(load_fbin(&args.query));
++    let (nq, gt_k, gt_ids) = load_ibin(&args.gt);
++    assert_eq!(nq, query.nrows());
++
++    let n = base.nrows();
++    let r_final = args.pass_schedule.last().expect("empty pass_schedule").r;
++    let alloc_max_deg = max_deg_with_slack(r_final);
++
++    let start = StartPointStrategy::Medoid
++        .compute(base.as_view())
++        .expect("compute medoid");
++    let pcfg = repr::Full::config(
++        num::Capacity::new(n),
++        num::MaxDegree::new(alloc_max_deg),
++        Metric::L2,
++        start,
++    )
++    .expect("provider config");
++    let mut provider = Some(Provider::<repr::Full<f32>, u32>::new(pcfg).expect("provider"));
++
++    let rt = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(args.threads)
++        .enable_all()
++        .build()
++        .expect("tokio runtime");
++
++    let t_total = Instant::now();
++    let mut final_index: Option<Arc<DiskANNIndex<Provider<repr::Full<f32>, u32>>>> = None;
++    let total_passes = args.pass_schedule.len();
++
++    for (pi, ps) in args.pass_schedule.iter().enumerate() {
++        let pass_max_deg = max_deg_with_slack(ps.r).min(alloc_max_deg);
++        let cfg = dgc::Builder::new_with(
++            ps.r,
++            dgc::MaxDegree::new(pass_max_deg),
++            ps.l,
++            Metric::L2.into(),
++            |b| {
++                b.alpha(ps.alpha);
++            },
++        )
++        .build()
++        .expect("index config");
++
++        let prov = provider.take().expect("provider available");
++        let index = Arc::new(DiskANNIndex::new(
++            cfg,
++            prov,
++            NonZeroUsize::new(args.threads),
++        ));
++        let order = Arc::new(shuffled_order(n, args.seed.wrapping_add(pi as u64)));
++        let t_pass = Instant::now();
++
++        rt.block_on(async {
++            let next_idx = Arc::new(AtomicUsize::new(0));
++            let mut handles = Vec::with_capacity(args.threads);
++            for _ in 0..args.threads {
++                let idx = index.clone();
++                let data = base.clone();
++                let ord = order.clone();
++                let ctr = next_idx.clone();
++                handles.push(tokio::spawn(async move {
++                    loop {
++                        let start_pos = ctr.fetch_add(128, Ordering::Relaxed);
++                        if start_pos >= n {
++                            break;
++                        }
++                        let end_pos = (start_pos + 128).min(n);
++                        for pos in start_pos..end_pos {
++                            let pt_id = ord[pos];
++                            let ext_id = pt_id as u32;
++                            if pi == 0 {
++                                idx.insert(&Strategy, &Context, &ext_id, data.row(pt_id))
++                                    .await
++                                    .expect("insert");
++                            } else {
++                                idx.relink(&Strategy, &Context, &ext_id, data.row(pt_id))
++                                    .await
++                                    .expect("relink");
++                            }
++                        }
++                    }
++                }));
++            }
++            for h in handles {
++                h.await.expect("worker join");
++            }
++        });
++
++        println!(
++            "Pass {}/{} (R={}, L={}, alpha={}) time: {:.2} seconds",
++            pi + 1,
++            total_passes,
++            ps.r,
++            ps.l,
++            ps.alpha,
++            t_pass.elapsed().as_secs_f64()
++        );
++
++        if pi + 1 < total_passes {
++            let owned = Arc::try_unwrap(index).expect("sole owner of index");
++            provider = Some(owned.into_provider());
++        } else {
++            final_index = Some(index);
++        }
++    }
++
++    let index = final_index.expect("final index");
++    rt.block_on(async {
++        let next_idx = Arc::new(AtomicUsize::new(0));
++        let mut handles = Vec::with_capacity(args.threads);
++        for _ in 0..args.threads {
++            let idx = index.clone();
++            let ctr = next_idx.clone();
++            handles.push(tokio::spawn(async move {
++                let mut internal_ids = Vec::with_capacity(128);
++                loop {
++                    let s = ctr.fetch_add(128, Ordering::Relaxed);
++                    if s >= n {
++                        break;
++                    }
++                    let e = (s + 128).min(n);
++                    internal_ids.clear();
++                    for ext in s..e {
++                        let iid = idx
++                            .provider()
++                            .to_internal_id(&Context, &(ext as u32))
++                            .expect("internal id");
++                        internal_ids.push(iid);
++                    }
++                    idx.prune_range(&Strategy, &Context, internal_ids.iter().copied())
++                        .await
++                        .expect("final prune_range");
++                }
++            }));
++        }
++        for h in handles {
++            h.await.expect("cleanup join");
++        }
++    });
++
++    let build_s = t_total.elapsed().as_secs_f64();
++    let deg_stats = rt.block_on(async {
++        let prune_strategy =
++            <Strategy as InsertStrategy<'_, Provider<repr::Full<f32>, u32>, &[f32]>>::prune_strategy(
++                &Strategy,
++            );
++        let mut prune_acc = prune_strategy
++            .prune_accessor(index.provider(), &Context, 1)
++            .expect("prune accessor");
++        let mut accessor = prune_acc.neighbors();
++        let mut ids = Vec::with_capacity(n);
++        for ext in 0..n {
++            ids.push(
++                index
++                    .provider()
++                    .to_internal_id(&Context, &(ext as u32))
++                    .expect("internal id"),
++            );
++        }
++        index
++            .get_degree_stats(&mut accessor, ids.into_iter())
++            .await
++            .expect("degree stats")
++    });
++    let avg_deg = deg_stats.avg_degree as f64;
++    println!("Total build time: {build_s:.3} s");
++    println!(
++        "Index built with degree: max:{} avg:{avg_deg:.4}",
++        deg_stats.max_degree
++    );
++
++    let gt_arc = Arc::new(gt_ids);
++    let mut csv_rows = Vec::with_capacity(args.search_ls.len());
++    for &search_l in &args.search_ls {
++        let t_q = Instant::now();
++        let total_cmps = Arc::new(AtomicUsize::new(0));
++        let next_q = Arc::new(AtomicUsize::new(0));
++        let recall_sum_bits = Arc::new(std::sync::atomic::AtomicU64::new(0));
++
++        rt.block_on(async {
++            let mut handles = Vec::with_capacity(args.threads);
++            for _ in 0..args.threads {
++                let idx = index.clone();
++                let bdata = base.clone();
++                let qdata = query.clone();
++                let gt_ref = gt_arc.clone();
++                let ctr = next_q.clone();
++                let cmps_ctr = total_cmps.clone();
++                let rec_ctr = recall_sum_bits.clone();
++                handles.push(tokio::spawn(async move {
++                    let mut neighbors = Vec::<Neighbor<u32>>::with_capacity(search_l);
++                    let mut local_cmps = 0usize;
++                    let mut local_hits = 0usize;
++                    loop {
++                        let q = ctr.fetch_add(16, Ordering::Relaxed);
++                        if q >= nq {
++                            break;
++                        }
++                        let qe = (q + 16).min(nq);
++                        for qi in q..qe {
++                            neighbors.clear();
++                            let params = Knn::new(search_l, None).expect("knn params");
++                            let stats = idx
++                                .search(params, &Strategy, &Context, qdata.row(qi), &mut neighbors)
++                                .await
++                                .expect("search");
++                            local_cmps += stats.cmps as usize;
++
++                            let gt_row = &gt_ref[qi * gt_k..(qi + 1) * gt_k];
++                            let k10 = 10.min(gt_k);
++                            let d_k10 = l2_sq(qdata.row(qi), bdata.row(gt_row[k10 - 1] as usize));
++                            let eps = 1e-5f32 * d_k10.max(1.0f32);
++                            for cand in neighbors.iter().take(k10) {
++                                if gt_row[..k10].contains(&cand.id()) || *cand.distance() <= d_k10 + eps {
++                                    local_hits += 1;
++                                }
++                            }
++                        }
++                    }
++                    cmps_ctr.fetch_add(local_cmps, Ordering::Relaxed);
++                    rec_ctr.fetch_add(local_hits as u64, Ordering::Relaxed);
++                }));
++            }
++            for h in handles {
++                h.await.expect("search join");
++            }
++        });
++
++        let elapsed = t_q.elapsed().as_secs_f64();
++        let qps = (nq as f64) / elapsed;
++        let avg_cmps = (total_cmps.load(Ordering::Relaxed) as f64) / (nq as f64);
++        let recall = (recall_sum_bits.load(Ordering::Relaxed) as f64) / ((nq * 10) as f64);
++        println!("L={search_l} recall={recall:.4} qps={qps:.2} cmps={avg_cmps:.2}");
++        csv_rows.push((search_l, recall, qps, avg_cmps));
++    }
++
++    let mut out = BufWriter::new(File::create(&args.out_csv).expect("create csv"));
++    writeln!(out, "GRAPH,Parameters,Size,Build_time,Avg_degree").unwrap();
++    writeln!(out, "DiskANN3_Rust,Vamana,0,{build_s:.3},{avg_deg:.4}").unwrap();
++    writeln!(out, "L,Target_recall,Actual_recall,QPS,Average_Cmps").unwrap();
++    for (l_val, rec, qps, cmps) in csv_rows {
++        writeln!(out, "{l_val},{rec:.6},{rec:.6},{qps:.2},{cmps:.2}").unwrap();
++    }
++}
+diff --git a/diskann/src/graph/index.rs b/diskann/src/graph/index.rs
+index ffb7796..32eb2e0 100644
+--- a/diskann/src/graph/index.rs
++++ b/diskann/src/graph/index.rs
+@@ -226,6 +226,99 @@ where
+         &mut self.data_provider
+     }
+ 
++    pub fn into_provider(self) -> DP {
++        self.data_provider
++    }
++
++    /// Re-link an already-inserted vector in Pass 2+ by searching and merging existing out-neighbors.
++    pub fn relink<'a, S, T>(
++        &'a self,
++        strategy: &'a S,
++        context: &'a DP::Context,
++        id: &DP::ExternalId,
++        vector: T,
++    ) -> impl SendFuture<ANNResult<()>>
++    where
++        S: InsertStrategy<'a, DP, T>,
++        DP::Error: Into<ANNError>,
++        T: Copy + Send,
++    {
++        async move {
++            let internal_id = self
++                .data_provider
++                .to_internal_id(context, id)
++                .into_ann_result()?;
++
++            let mut accessor = strategy
++                .insert_search_accessor(&self.data_provider, context, vector)
++                .into_ann_result()?;
++
++            let num_start_ids = accessor.num_starting_points().await?;
++
++            let prune_strategy = strategy.prune_strategy();
++            let mut prune_accessor = prune_strategy
++                .prune_accessor(&self.data_provider, context, self.max_occlusion_size())
++                .into_ann_result()?;
++
++            let mut scratch = self.search_scratch(self.l_build(), num_start_ids);
++            let search_l = scratch.best.search_l();
++            let mut search_record =
++                VisitedSearchRecord::new(self.estimate_visited_set_capacity(Some(search_l)));
++
++            self.search_internal(None, &mut accessor, &mut scratch, &mut search_record)
++                .await?;
++
++            let mut existing = AdjacencyList::with_capacity(self.max_degree_with_slack());
++            prune_accessor
++                .neighbors()
++                .get_neighbors(internal_id, &mut existing)
++                .await?;
++
++            let mut extras = Vec::with_capacity(existing.len());
++            for nbr in existing.iter() {
++                if *nbr != internal_id && !search_record.visited.iter().any(|n| *n.id() == *nbr) {
++                    extras.push(*nbr);
++                }
++            }
++
++            let mut prune_scratch = prune::Scratch::new();
++            let options = prune::Options {
++                force_saturate: false,
++            };
++
++            self.robust_prune_with(
++                &mut prune_accessor,
++                internal_id,
++                extras.iter().copied(),
++                &mut search_record,
++                &mut prune_scratch,
++                options,
++            )
++            .await
++            .escalate("relink does not support transient errors")?;
++
++            let new_neighbors = prune_scratch.neighbors.clone();
++            prune_accessor
++                .neighbors()
++                .set_neighbors(internal_id, &new_neighbors)
++                .await?;
++
++            let num_back_edges = self.config.max_backedges().get();
++            for source in new_neighbors.iter().take(num_back_edges) {
++                self.add_edge_and_prune(
++                    &mut prune_accessor,
++                    std::slice::from_ref(&internal_id),
++                    *source,
++                    &mut prune_scratch,
++                    None,
++                )
++                .await?;
++            }
++
++            Ok(())
++        }
++    }
++
+     /// Insert a vector into the index with the given `id` and `vector`.
+     pub fn insert<'a, S, T>(
+         &'a self,

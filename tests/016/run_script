@@ -1,0 +1,356 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "csv"
+require "etc"
+require "fileutils"
+require "json"
+require "optparse"
+
+EXP_DIR = File.expand_path(__dir__)
+REPO_ROOT = File.expand_path("../..", EXP_DIR)
+PATCH_PATH = File.join(EXP_DIR, "diskann.patch")
+ANALYZER_SRC = File.join(EXP_DIR, "analyze_navigability.cpp")
+RESULTS_DIR = File.join(EXP_DIR, "results")
+
+USER_NAME = ENV.fetch("USER", "sariel")
+OLD_TMP_ROOT = "/tmp/#{USER_NAME}/disk_ann"
+TMP_ROOT = ENV.fetch("DISKANN_TMP_ROOT") { Dir.exist?("/home/tmp") ? "/home/tmp/#{USER_NAME}/disk_ann" : OLD_TMP_ROOT }
+WORK_ROOT = File.join(TMP_ROOT, "exp016")
+DISKANN_DIR = File.join(WORK_ROOT, "DiskANN")
+BUILD_DIR = File.join(DISKANN_DIR, "build")
+ANALYZER_BIN = File.join(WORK_ROOT, "analyze_navigability")
+DATA_ROOT = File.join(TMP_ROOT, "data")
+BIN_DIR = File.join(TMP_ROOT, "bin")
+SYS_TMP_DIR = File.join(TMP_ROOT, "tmp")
+LOG_DIR = File.join(WORK_ROOT, "logs")
+IDX_DIR = File.join(WORK_ROOT, "idx_tmp")
+
+GIST_URL = "ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz"
+T2I_BASE_URL = "https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin"
+T2I_QUERY_URL = "https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/query.public.100K.fbin"
+
+METHODS = [
+  ["01_stock_c1_L96",     %w[-R 64 -L 96  --alpha 1.2 --num_passes 1 --seed 1]],
+  ["03_stock_c3_L96",     %w[-R 64 -L 96  --alpha 1.2 --num_passes 3 --seed 1]],
+  ["13_3p_rebudget_L160", %w[-R 64 -L 160 --alpha 1.2 --pass_schedule 12:24:1.0,32:64:1.1,64:160:1.2 --seed 1]]
+].freeze
+
+SMOKE_METHODS = [
+  ["01_stock_c1_L48",    %w[-R 32 -L 48 --alpha 1.2 --num_passes 1 --seed 1]],
+  ["03_stock_c3_L48",    %w[-R 32 -L 48 --alpha 1.2 --num_passes 3 --seed 1]],
+  ["13_3p_rebudget_L80", %w[-R 32 -L 80 --alpha 1.2 --pass_schedule 8:16:1.0,16:32:1.1,32:80:1.2 --seed 1]]
+].freeze
+
+def parse_options(argv)
+  opts = { smoke10k: false, no_commit: false, threads: nil, datasets: %w[sift1m t2i1m_cos gist1m] }
+  OptionParser.new do |p|
+    p.on("--smoke10k", "Run quick 10K local sanity check") { opts[:smoke10k] = true }
+    p.on("--no-commit", "Skip git add/commit on results") { opts[:no_commit] = true }
+    p.on("--threads N", Integer, "Override thread count") { |v| opts[:threads] = v }
+    p.on("--datasets LIST", "Comma-separated datasets (sift1m,t2i1m_cos,gist1m)") { |v| opts[:datasets] = v.split(",") }
+  end.parse!(argv)
+  opts
+end
+
+def resolve_threads(opts)
+  return opts[:threads].to_s if opts[:threads]
+  return ENV["PARLAY_NUM_THREADS"] if ENV["PARLAY_NUM_THREADS"] && !ENV["PARLAY_NUM_THREADS"].empty?
+
+  Etc.nprocessors.to_s
+end
+
+def find_optional(candidates)
+  candidates.find { |p| File.exist?(p) }
+end
+
+def fbin_count(path)
+  File.open(path, "rb") { |f| f.read(4).unpack1("l<") }
+end
+
+def download_file(url, dst, range: nil)
+  return dst if File.exist?(dst) && File.size(dst).positive?
+
+  FileUtils.mkdir_p(File.dirname(dst))
+  part = "#{dst}.part"
+  cmd = ["curl", "-fL", "--retry", "3", "-o", part]
+  cmd.push("-r", range) if range
+  cmd << url
+  puts "Downloading #{url} -> #{dst}"
+  raise "Download failed: #{url}" unless system(*cmd)
+
+  File.rename(part, dst)
+  dst
+end
+
+def copy_fvecs_records(fin, fout, dim)
+  vec_bytes = dim * 4
+  stride = 4 + vec_bytes
+  while (buf = fin.read(stride * 1024))
+    recs = buf.bytesize / stride
+    recs.times { |i| fout.write(buf.byteslice(i * stride + 4, vec_bytes)) }
+  end
+end
+
+def convert_fvecs_to_fbin(src, dst)
+  fsize = File.size(src)
+  dim = fbin_count(src)
+  stride = 4 + dim * 4
+  raise "Invalid fvecs size: #{src}" unless (fsize % stride).zero?
+
+  part = "#{dst}.part"
+  File.open(src, "rb") do |fin|
+    File.open(part, "wb") do |fout|
+      fout.write([fsize / stride, dim].pack("l<2"))
+      copy_fvecs_records(fin, fout, dim)
+    end
+  end
+  File.rename(part, dst)
+end
+
+def normalize_chunk(buf, dim)
+  floats = buf.unpack("e*")
+  out = Array.new(floats.length, 0.0)
+  (0...floats.length).step(dim) do |off|
+    sq = 0.0
+    dim.times { |j| sq += floats[off + j] * floats[off + j] }
+    inv = sq.positive? ? (1.0 / Math.sqrt(sq)) : 0.0
+    dim.times { |j| out[off + j] = floats[off + j] * inv }
+  end
+  out.pack("e*")
+end
+
+def stream_normalized_vectors(fin, fout, count, dim)
+  left = count
+  while left.positive?
+    batch = [left, 4096].min
+    buf = fin.read(batch * dim * 4)
+    raise "Unexpected EOF normalizing vectors" unless buf && buf.bytesize == batch * dim * 4
+
+    fout.write(normalize_chunk(buf, dim))
+    left -= batch
+  end
+end
+
+def crop_and_normalize_fbin(src, dst, count)
+  return dst if File.exist?(dst) && File.size(dst) > 8
+
+  part = "#{dst}.part"
+  File.open(src, "rb") do |fin|
+    n, dim = fin.read(8).unpack("l<2")
+    raise "Expected >= #{count} vectors in #{src}, got #{n}" if n < count
+
+    File.open(part, "wb") do |fout|
+      fout.write([count, dim].pack("l<2"))
+      stream_normalized_vectors(fin, fout, count, dim)
+    end
+  end
+  File.rename(part, dst)
+  dst
+end
+
+def ensure_gt(gt_bin, base, query, gt_out, env)
+  return gt_out if File.exist?(gt_out) && File.size(gt_out) > 8
+  raise "Missing GT #{gt_out} and no compute_groundtruth binary" unless gt_bin && File.executable?(gt_bin)
+
+  cmd = [gt_bin, "-base_path", base, "-query_path", query, "-data_type", "float", "-dist_func", "Euclidian", "-k", "100", "-gt_path", gt_out]
+  raise "compute_groundtruth failed for #{gt_out}" unless system(env, *cmd)
+
+  gt_out
+end
+
+def prepare_sift1m(gt_bin, env)
+  sdir = File.join(DATA_ROOT, "sift")
+  FileUtils.mkdir_p(sdir)
+  base = File.join(sdir, "base.1M.fbin")
+  query = File.join(sdir, "query.10K.fbin")
+  convert_fvecs_to_fbin(find_optional([File.join(REPO_ROOT, "data/sift/base.fvecs"), "/home/data/nn/sift/base.fvecs"]), base) unless File.exist?(base)
+  convert_fvecs_to_fbin(find_optional([File.join(REPO_ROOT, "data/sift/query.fvecs"), "/home/data/nn/sift/query.fvecs"]), query) unless File.exist?(query)
+  { name: "sift1m", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(sdir, "gt.1M.ibin"), env) }
+end
+
+def prepare_gist1m(gt_bin, env)
+  gdir = File.join(DATA_ROOT, "gist")
+  FileUtils.mkdir_p(gdir)
+  base = File.join(gdir, "base.1M.fbin")
+  query = File.join(gdir, "query.1K.fbin")
+  unless File.exist?(base) && File.exist?(query)
+    b_cands = [File.join(REPO_ROOT, "data/gist/gist_base.fvecs"), "/home/data/nn/gist/gist_base.fvecs", "/home/data/nn/gist/base.fvecs", File.join(gdir, "gist/gist_base.fvecs")]
+    unless find_optional(b_cands)
+      tgz = download_file(GIST_URL, File.join(gdir, "gist.tar.gz"))
+      raise "tar extract failed" unless system("tar", "-xzf", tgz, "-C", gdir)
+    end
+    convert_fvecs_to_fbin(find_optional(b_cands), base) unless File.exist?(base)
+    q_cands = [File.join(REPO_ROOT, "data/gist/gist_query.fvecs"), "/home/data/nn/gist/gist_query.fvecs", "/home/data/nn/gist/query.fvecs", File.join(gdir, "gist/gist_query.fvecs")]
+    convert_fvecs_to_fbin(find_optional(q_cands), query) unless File.exist?(query)
+  end
+  { name: "gist1m", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(gdir, "gt.1M.ibin"), env) }
+end
+
+def prepare_t2i1m(gt_bin, env)
+  tdir = File.join(DATA_ROOT, "t2i")
+  FileUtils.mkdir_p(tdir)
+  base = File.join(tdir, "base.1M.norm.fbin")
+  query = File.join(tdir, "query.10K.norm.fbin")
+  unless File.exist?(base)
+    raw_b = find_optional([File.join(REPO_ROOT, "data/t2i/base.10M.fbin"), "/home/data/nn/t2i/base.10M.fbin", "/home/data/nn/text2image/base.10M.fbin", File.join(tdir, "base.1M.raw.fbin")])
+    raw_b ||= download_file(T2I_BASE_URL, File.join(tdir, "base.1M.raw.fbin"), range: "0-800000007")
+    crop_and_normalize_fbin(raw_b, base, 1_000_000)
+  end
+  unless File.exist?(query)
+    raw_q = find_optional([File.join(REPO_ROOT, "data/t2i/query.public.100K.fbin"), "/home/data/nn/t2i/query.public.100K.fbin", "/home/data/nn/text2image/query.public.100K.fbin", File.join(tdir, "query.10K.raw.fbin")])
+    raw_q ||= download_file(T2I_QUERY_URL, File.join(tdir, "query.10K.raw.fbin"), range: "0-8000007")
+    crop_and_normalize_fbin(raw_q, query, 10_000)
+  end
+  { name: "t2i1m_cos", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(tdir, "gt.1M.norm.ibin"), env) }
+end
+
+def seed_diskann_clone(env)
+  return if File.exist?(File.join(DISKANN_DIR, "CMakeLists.txt"))
+
+  FileUtils.mkdir_p(WORK_ROOT)
+  cached = [File.join(TMP_ROOT, "exp015/DiskANN"), File.join(TMP_ROOT, "DiskANN"), File.join(OLD_TMP_ROOT, "DiskANN")].find { |p| File.exist?(File.join(p, "CMakeLists.txt")) }
+  if cached
+    FileUtils.cp_r(cached, DISKANN_DIR)
+    FileUtils.rm_rf(BUILD_DIR)
+  else
+    ok = system(env, "git", "clone", "--branch", "cpp_main", "--depth", "1", "https://github.com/microsoft/DiskANN.git", DISKANN_DIR)
+    raise "Failed to clone DiskANN" unless ok
+  end
+end
+
+def prepare_binaries(jobs, env)
+  seed_diskann_clone(env)
+  raise "Clean checkout failed" unless system(env, "git", "-C", DISKANN_DIR, "checkout", "--", ".")
+  raise "Patch failed" unless system(env, "git", "-C", DISKANN_DIR, "apply", PATCH_PATH)
+  raise "CMake configure failed" unless system(env, "cmake", "-S", DISKANN_DIR, "-B", BUILD_DIR, "-DCMAKE_BUILD_TYPE=Release", "-DMEMORY_ONLY=ON")
+  raise "Build DiskANN failed" unless system(env, "make", "-j#{jobs}", "-C", BUILD_DIR, "build_memory_index")
+  raise "Compile analyzer failed" unless system(env, "g++", "-O3", "-march=native", "-fopenmp", "-std=c++17", ANALYZER_SRC, "-o", ANALYZER_BIN)
+
+  [File.join(BUILD_DIR, "apps/build_memory_index"), ANALYZER_BIN]
+end
+
+def run_analysis(build_bin, analyzer_bin, ds, method_name, flags, env, opts)
+  tag = "#{ds[:name]}_#{method_name}"
+  json_path = File.join(RESULTS_DIR, "#{tag}.json")
+  csv_path = File.join(RESULTS_DIR, "#{tag}.csv")
+  return puts("SKIP #{tag}") if File.exist?(json_path) && File.exist?(csv_path)
+
+  idx_prefix = File.join(IDX_DIR, tag)
+  build_log = File.join(LOG_DIR, "#{tag}.build.log")
+  threads = env["PARLAY_NUM_THREADS"]
+  bcmd = [build_bin, "--data_type", "float", "--dist_fn", "l2", "--data_path", ds[:base], "--index_path_prefix", idx_prefix, "-T", threads, *flags]
+  puts "START #{tag} (threads=#{threads})"
+  $stdout.flush
+  raise "Build failed: #{tag}" unless system(env, *bcmd, out: build_log, err: %i[child out])
+
+  pairs = opts[:smoke10k] ? "10000" : "100000"
+  targets = opts[:smoke10k] ? "2000" : "10000"
+  acmd = [
+    analyzer_bin, "--graph", idx_prefix, "--base", ds[:base], "--query", ds[:query], "--gt", ds[:gt],
+    "--alpha", "1.2", "--pairs", pairs, "--targets", targets, "--threads", threads,
+    "--out_json", json_path, "--out_csv", csv_path
+  ]
+  raise "Analyze failed: #{tag}" unless system(env, *acmd)
+
+  Dir.glob("#{idx_prefix}*").each { |p| FileUtils.rm_f(p) }
+  puts "DONE  #{tag}"
+end
+
+def append_pairwise_table(lines, ds_name, methods)
+  lines << "## #{ds_name.upcase} — Pairwise Navigability & In-Graph Routing"
+  lines << ""
+  lines << "| Method | AvgDeg | Direct% | Navigable% (`d'<d`) | LocalMin% | $\\alpha_{sq}$% | $\\alpha_{L2}$% | L=1 Reach% | L=10 Std/Mono% | L=50 Std/Mono% | L=100 Std/Mono% |"
+  lines << "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+  methods.each do |m, _|
+    jp = File.join(RESULTS_DIR, "#{ds_name}_#{m}.json")
+    next unless File.exist?(jp)
+
+    j = JSON.parse(File.read(jp))
+    cols = [
+      "`#{m}`", format("%.2f", j["avg_deg"]), format("%.3f", j["pair_direct_pct"]),
+      format("%.1f", j["pair_navigable_pct"]), format("%.1f", j["pair_local_min_pct"]),
+      format("%.1f", j["pair_alpha_sq_pct"]), format("%.1f", j["pair_alpha_l2_pct"]),
+      format("%.2f", j["ig_greedy_reach_pct"]),
+      format("%.1f / %.1f", j["ig_std_L10"], j["ig_mono_L10"]),
+      format("%.1f / %.1f", j["ig_std_L50"], j["ig_mono_L50"]),
+      format("%.1f / %.1f", j["ig_std_L100"], j["ig_mono_L100"])
+    ]
+    lines << "| #{cols.join(' | ')} |"
+  end
+  lines << ""
+end
+
+def append_query_table(lines, ds_name, methods)
+  lines << "### #{ds_name.upcase} — Real-Query Beam Sweep (Standard vs. Strictly-Monotone)"
+  lines << ""
+  lines << "| Method | L | Std R@1 | Mono R@1 | Std R@10 | Mono R@10 | Std DeadEnd% | Std $\\alpha_{L2}$% | Win Uphill% | Avg Uphill Hops |"
+  lines << "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+  methods.each do |m, _|
+    cp = File.join(RESULTS_DIR, "#{ds_name}_#{m}.csv")
+    next unless File.exist?(cp)
+
+    rows = CSV.read(cp, headers: true)
+    by_key = rows.each_with_object({}) { |r, h| h[[r["mode"], r["L"].to_i]] = r }
+    [1, 10, 50, 100, 200, 400].each do |l_val|
+      s = by_key[["standard", l_val]]
+      mo = by_key[["monotone", l_val]]
+      next unless s && mo
+
+      cols = [
+        "`#{m}`", l_val, format("%.2f", s["recall1"].to_f), format("%.2f", mo["recall1"].to_f),
+        format("%.2f", s["recall10"].to_f), format("%.2f", mo["recall10"].to_f),
+        format("%.1f", s["exp_dead_end_pct"].to_f), format("%.1f", s["exp_alpha_l2_pct"].to_f),
+        format("%.1f", s["win_path_nonmono_pct"].to_f), format("%.2f", s["win_path_avg_uphill"].to_f)
+      ]
+      lines << "| #{cols.join(' | ')} |"
+    end
+  end
+  lines << ""
+end
+
+def write_summary(threads, ds_names, methods)
+  host = `hostname`.strip
+  lines = ["# Experiment `016` Results — Navigability & Beam Escape (`#{host}`, `threads=#{threads}`)", ""]
+  ds_names.each do |name|
+    append_pairwise_table(lines, name, methods)
+    append_query_table(lines, name, methods)
+  end
+  out = File.join(RESULTS_DIR, "summary.md")
+  File.write(out, "#{lines.join("\n")}\n")
+  puts "Wrote #{out}"
+end
+
+def main
+  opts = parse_options(ARGV)
+  threads = resolve_threads(opts)
+  env = { "PARLAY_NUM_THREADS" => threads, "OMP_NUM_THREADS" => threads, "OPENBLAS_NUM_THREADS" => "1", "TMPDIR" => SYS_TMP_DIR }
+  [RESULTS_DIR, LOG_DIR, IDX_DIR, BIN_DIR, SYS_TMP_DIR].each { |d| FileUtils.mkdir_p(d) }
+
+  build_bin, analyzer_bin = prepare_binaries(threads, env)
+  gt_bin = find_optional([File.join(BIN_DIR, "compute_groundtruth"), File.join(TMP_ROOT, "ParlayANN/data_tools/compute_groundtruth"), File.join(OLD_TMP_ROOT, "ParlayANN/data_tools/compute_groundtruth")])
+  if opts[:smoke10k]
+    sdir = "/tmp/#{USER_NAME}/disk_ann/sanity10k"
+    ds_list = [{ name: "sift10k", base: "#{sdir}/base.10K.fbin", query: "#{sdir}/query.1K.fbin", gt: "#{sdir}/gt.10K.ibin" }]
+    methods = SMOKE_METHODS
+  else
+    ds_list = opts[:datasets].map do |name|
+      case name
+      when "sift1m" then prepare_sift1m(gt_bin, env)
+      when "t2i1m_cos" then prepare_t2i1m(gt_bin, env)
+      when "gist1m" then prepare_gist1m(gt_bin, env)
+      else raise "Unknown dataset: #{name}"
+      end
+    end
+    methods = METHODS
+  end
+
+  ds_list.each { |ds| methods.each { |m, fl| run_analysis(build_bin, analyzer_bin, ds, m, fl, env, opts) } }
+  write_summary(threads, ds_list.map { |d| d[:name] }, methods)
+  return if opts[:no_commit]
+
+  system("git", "-C", REPO_ROOT, "add", File.join(EXP_DIR, "results")) || raise("git add failed")
+  system("git", "-C", REPO_ROOT, "commit", "-m", "Add experiment 016 navigability results") || raise("git commit failed")
+end
+
+main

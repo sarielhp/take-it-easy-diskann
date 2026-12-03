@@ -1,0 +1,104 @@
+diff --git a/diskann/src/graph/index.rs b/diskann/src/graph/index.rs
+index ffb7796..32eb2e0 100644
+--- a/diskann/src/graph/index.rs
++++ b/diskann/src/graph/index.rs
+@@ -226,6 +226,99 @@ where
+         &mut self.data_provider
+     }
+ 
++    pub fn into_provider(self) -> DP {
++        self.data_provider
++    }
++
++    /// Re-link an already-inserted vector in Pass 2+ by searching and merging existing out-neighbors.
++    pub fn relink<'a, S, T>(
++        &'a self,
++        strategy: &'a S,
++        context: &'a DP::Context,
++        id: &DP::ExternalId,
++        vector: T,
++    ) -> impl SendFuture<ANNResult<()>>
++    where
++        S: InsertStrategy<'a, DP, T>,
++        DP::Error: Into<ANNError>,
++        T: Copy + Send,
++    {
++        async move {
++            let internal_id = self
++                .data_provider
++                .to_internal_id(context, id)
++                .into_ann_result()?;
++
++            let mut accessor = strategy
++                .insert_search_accessor(&self.data_provider, context, vector)
++                .into_ann_result()?;
++
++            let num_start_ids = accessor.num_starting_points().await?;
++
++            let prune_strategy = strategy.prune_strategy();
++            let mut prune_accessor = prune_strategy
++                .prune_accessor(&self.data_provider, context, self.max_occlusion_size())
++                .into_ann_result()?;
++
++            let mut scratch = self.search_scratch(self.l_build(), num_start_ids);
++            let search_l = scratch.best.search_l();
++            let mut search_record =
++                VisitedSearchRecord::new(self.estimate_visited_set_capacity(Some(search_l)));
++
++            self.search_internal(None, &mut accessor, &mut scratch, &mut search_record)
++                .await?;
++
++            let mut existing = AdjacencyList::with_capacity(self.max_degree_with_slack());
++            prune_accessor
++                .neighbors()
++                .get_neighbors(internal_id, &mut existing)
++                .await?;
++
++            let mut extras = Vec::with_capacity(existing.len());
++            for nbr in existing.iter() {
++                if *nbr != internal_id && !search_record.visited.iter().any(|n| *n.id() == *nbr) {
++                    extras.push(*nbr);
++                }
++            }
++
++            let mut prune_scratch = prune::Scratch::new();
++            let options = prune::Options {
++                force_saturate: false,
++            };
++
++            self.robust_prune_with(
++                &mut prune_accessor,
++                internal_id,
++                extras.iter().copied(),
++                &mut search_record,
++                &mut prune_scratch,
++                options,
++            )
++            .await
++            .escalate("relink does not support transient errors")?;
++
++            let new_neighbors = prune_scratch.neighbors.clone();
++            prune_accessor
++                .neighbors()
++                .set_neighbors(internal_id, &new_neighbors)
++                .await?;
++
++            let num_back_edges = self.config.max_backedges().get();
++            for source in new_neighbors.iter().take(num_back_edges) {
++                self.add_edge_and_prune(
++                    &mut prune_accessor,
++                    std::slice::from_ref(&internal_id),
++                    *source,
++                    &mut prune_scratch,
++                    None,
++                )
++                .await?;
++            }
++
++            Ok(())
++        }
++    }
++
+     /// Insert a vector into the index with the given `id` and `vector`.
+     pub fn insert<'a, S, T>(
+         &'a self,

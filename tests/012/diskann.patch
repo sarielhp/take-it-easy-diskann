@@ -1,0 +1,804 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3d3d2b8..e051adb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,9 @@
+ cmake_minimum_required(VERSION 3.15)
+ project(diskann)
+ 
++option(MEMORY_ONLY "Build only in-memory index binaries (no libaio required)" OFF)
++option(FORCE_BUILTIN_CBLAS "Force built-in CBLAS fallback" OFF)
++
+ set(CMAKE_STANDARD 17)
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -54,7 +57,10 @@ endif()
+ include_directories(${PROJECT_SOURCE_DIR}/include)
+ 
+ if(NOT PYBIND)
+-    set(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS ON)
++    find_library(TCMALLOC_LIB tcmalloc)
++    if(TCMALLOC_LIB)
++        set(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS ON)
++    endif()
+ endif()
+ # It's necessary to include tcmalloc headers only if calling into MallocExtension interface.
+ # For using tcmalloc in DiskANN tools, it's enough to just link with tcmalloc.
+@@ -152,11 +158,6 @@ else()
+         endif()
+     endforeach()
+ 
+-    if(NOT OMP_PATH)
+-        message(FATAL_ERROR "Could not find Intel OMP in standard locations; use -DOMP_PATH to specify the install location for your environment")
+-    endif()
+-    link_directories(${OMP_PATH})
+-
+     set(POSSIBLE_MKL_LIB_PATHS "/opt/intel/oneapi/mkl/latest/lib/intel64/libmkl_core.so;/usr/lib/x86_64-linux-gnu/libmkl_core.so;/opt/intel/mkl/lib/intel64/libmkl_core.so")
+     foreach(POSSIBLE_MKL_LIB_PATH ${POSSIBLE_MKL_LIB_PATHS})
+         if (EXISTS ${POSSIBLE_MKL_LIB_PATH})
+@@ -170,42 +171,53 @@ else()
+             set(MKL_INCLUDE_PATH ${POSSIBLE_MKL_INCLUDE_PATH})
+         endif()
+     endforeach()
+-    if(NOT MKL_PATH)
+-        message(FATAL_ERROR "Could not find Intel MKL in standard locations; use -DMKL_PATH to specify the install location for your environment")
+-    elseif(NOT MKL_INCLUDE_PATH)
+-        message(FATAL_ERROR "Could not find Intel MKL in standard locations; use -DMKL_INCLUDE_PATH to specify the install location for headers for your environment")
+-    endif()
+-    if (EXISTS ${MKL_PATH}/libmkl_def.so.2)
+-        set(MKL_DEF_SO ${MKL_PATH}/libmkl_def.so.2)
+-    elseif(EXISTS ${MKL_PATH}/libmkl_def.so)
+-        set(MKL_DEF_SO ${MKL_PATH}/libmkl_def.so)
+-    else()
+-        message(FATAL_ERROR "Despite finding MKL, libmkl_def.so was not found in expected locations.")
+-    endif()
+-    link_directories(${MKL_PATH})
+-    include_directories(${MKL_INCLUDE_PATH})
+ 
+-    # compile flags and link libraries
+-    add_compile_options(-m64 -Wl,--no-as-needed)
+-    if (NOT PYBIND)
+-        link_libraries(mkl_intel_ilp64 mkl_intel_thread mkl_core iomp5 pthread m dl)
++    if(OMP_PATH AND MKL_PATH AND MKL_INCLUDE_PATH)
++        link_directories(${OMP_PATH})
++        if (EXISTS ${MKL_PATH}/libmkl_def.so.2)
++            set(MKL_DEF_SO ${MKL_PATH}/libmkl_def.so.2)
++        elseif(EXISTS ${MKL_PATH}/libmkl_def.so)
++            set(MKL_DEF_SO ${MKL_PATH}/libmkl_def.so)
++        else()
++            message(FATAL_ERROR "Despite finding MKL, libmkl_def.so was not found in expected locations.")
++        endif()
++        link_directories(${MKL_PATH})
++        include_directories(${MKL_INCLUDE_PATH})
++
++        # compile flags and link libraries
++        add_compile_options(-m64 -Wl,--no-as-needed)
++        if (NOT PYBIND)
++            link_libraries(mkl_intel_ilp64 mkl_intel_thread mkl_core iomp5 pthread m dl)
++        else()
++            # static linking for python so as to minimize customer dependency issues
++            link_libraries(
++                    ${MKL_PATH}/libmkl_intel_ilp64.a
++                    ${MKL_PATH}/libmkl_intel_thread.a
++                    ${MKL_PATH}/libmkl_core.a
++                    ${MKL_DEF_SO}
++                    iomp5
++                    pthread
++                    m
++                    dl
++            )
++        endif()
++        add_definitions(-DMKL_ILP64)
+     else()
+-        # static linking for python so as to minimize customer dependency issues
+-        link_libraries(
+-                ${MKL_PATH}/libmkl_intel_ilp64.a
+-                ${MKL_PATH}/libmkl_intel_thread.a
+-                ${MKL_PATH}/libmkl_core.a
+-                ${MKL_DEF_SO}
+-                iomp5
+-                pthread
+-                m
+-                dl
+-        )
++        find_library(OPENBLAS_LIB NAMES openblas libopenblas.so.0)
++        find_path(CBLAS_INC cblas.h PATH_SUFFIXES x86_64-linux-gnu openblas)
++        if(NOT FORCE_BUILTIN_CBLAS AND OPENBLAS_LIB AND CBLAS_INC)
++            message(STATUS "Intel MKL not found; falling back to OpenBLAS: ${OPENBLAS_LIB} (${CBLAS_INC})")
++            include_directories(${CBLAS_INC})
++            add_definitions(-DUSE_OPENBLAS)
++            link_libraries(${OPENBLAS_LIB} pthread m dl)
++        else()
++            message(STATUS "Intel MKL/OpenBLAS not found; using built-in CBLAS fallback")
++            add_definitions(-DUSE_BUILTIN_CBLAS)
++            link_libraries(pthread m dl)
++        endif()
+     endif()
+ endif()
+ 
+-add_definitions(-DMKL_ILP64)
+-
+ # Section for tcmalloc. The DiskANN tools are always linked to tcmalloc. For Windows, they also need to
+ # force-include the _tcmalloc symbol for enabling tcmalloc.
+ #
+@@ -248,7 +260,11 @@ if (MSVC)
+ 
+     set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS libtcmalloc_minimal_for_exe)
+ elseif(NOT PYBIND)
+-    set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS "-ltcmalloc")
++    if(TCMALLOC_LIB)
++        set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS "${TCMALLOC_LIB}")
++    else()
++        set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS "")
++    endif()
+ endif()
+ 
+ if (DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS)
+@@ -260,7 +276,12 @@ if (DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS)
+ endif()
+ 
+ if (NOT MSVC)
+-    set(DISKANN_ASYNC_LIB aio)
++    if (MEMORY_ONLY)
++        add_definitions(-DDISKANN_MEMORY_ONLY)
++        set(DISKANN_ASYNC_LIB "")
++    else()
++        set(DISKANN_ASYNC_LIB aio)
++    endif()
+ endif()
+ 
+ #Main compiler/linker settings 
+@@ -302,7 +323,9 @@ endif()
+ add_subdirectory(src)
+ if (NOT PYBIND)
+     add_subdirectory(apps)
+-    add_subdirectory(apps/utils)
++    if (NOT MEMORY_ONLY)
++        add_subdirectory(apps/utils)
++    endif()
+ endif()
+ 
+ if (UNIT_TEST)
+diff --git a/apps/CMakeLists.txt b/apps/CMakeLists.txt
+index e42c0b6..95a78e8 100644
+--- a/apps/CMakeLists.txt
++++ b/apps/CMakeLists.txt
+@@ -7,36 +7,42 @@ set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+ add_executable(build_memory_index build_memory_index.cpp)
+ target_link_libraries(build_memory_index ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+ 
+-add_executable(build_stitched_index build_stitched_index.cpp)
+-target_link_libraries(build_stitched_index ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+-
+ add_executable(search_memory_index search_memory_index.cpp)
+ target_link_libraries(search_memory_index ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+ 
+-add_executable(build_disk_index build_disk_index.cpp)
+-target_link_libraries(build_disk_index ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} ${DISKANN_ASYNC_LIB} Boost::program_options)
++if (NOT MEMORY_ONLY)
++    add_executable(build_stitched_index build_stitched_index.cpp)
++    target_link_libraries(build_stitched_index ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
++
++    add_executable(build_disk_index build_disk_index.cpp)
++    target_link_libraries(build_disk_index ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} ${DISKANN_ASYNC_LIB} Boost::program_options)
+ 
+-add_executable(search_disk_index search_disk_index.cpp)
+-target_link_libraries(search_disk_index ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
++    add_executable(search_disk_index search_disk_index.cpp)
++    target_link_libraries(search_disk_index ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+ 
+-add_executable(range_search_disk_index range_search_disk_index.cpp)
+-target_link_libraries(range_search_disk_index ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
++    add_executable(range_search_disk_index range_search_disk_index.cpp)
++    target_link_libraries(range_search_disk_index ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+ 
+-add_executable(test_streaming_scenario test_streaming_scenario.cpp)
+-target_link_libraries(test_streaming_scenario ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
++    add_executable(test_streaming_scenario test_streaming_scenario.cpp)
++    target_link_libraries(test_streaming_scenario ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+ 
+-add_executable(test_insert_deletes_consolidate test_insert_deletes_consolidate.cpp)
+-target_link_libraries(test_insert_deletes_consolidate ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
++    add_executable(test_insert_deletes_consolidate test_insert_deletes_consolidate.cpp)
++    target_link_libraries(test_insert_deletes_consolidate ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
++endif()
+ 
+ if (NOT MSVC)
+-    install(TARGETS build_memory_index
+-            build_stitched_index
+-            search_memory_index
+-            build_disk_index
+-            search_disk_index
+-            range_search_disk_index
+-            test_streaming_scenario
+-            test_insert_deletes_consolidate
+-            RUNTIME
+-    )
++    if (MEMORY_ONLY)
++        install(TARGETS build_memory_index search_memory_index RUNTIME)
++    else()
++        install(TARGETS build_memory_index
++                build_stitched_index
++                search_memory_index
++                build_disk_index
++                search_disk_index
++                range_search_disk_index
++                test_streaming_scenario
++                test_insert_deletes_consolidate
++                RUNTIME
++        )
++    endif()
+ endif()
+diff --git a/apps/build_memory_index.cpp b/apps/build_memory_index.cpp
+index 544e42d..8e664ab 100644
+--- a/apps/build_memory_index.cpp
++++ b/apps/build_memory_index.cpp
+@@ -2,7 +2,10 @@
+ // Licensed under the MIT license.
+ 
+ #include <omp.h>
++#include <algorithm>
+ #include <cstring>
++#include <sstream>
++#include <vector>
+ #include <boost/program_options.hpp>
+ 
+ #include "index.h"
+@@ -24,8 +27,9 @@ namespace po = boost::program_options;
+ 
+ int main(int argc, char **argv)
+ {
+-    std::string data_type, dist_fn, data_path, index_path_prefix, label_file, universal_label, label_type;
+-    uint32_t num_threads, R, L, Lf, build_PQ_bytes;
++    std::string data_type, dist_fn, data_path, index_path_prefix, label_file, universal_label, label_type,
++        pass_schedule_str;
++    uint32_t num_threads, R, L, Lf, build_PQ_bytes, num_passes;
+     float alpha;
+     bool use_pq_build, use_opq;
+ 
+@@ -70,6 +74,10 @@ int main(int argc, char **argv)
+                                        program_options_utils::FILTERED_LBUILD);
+         optional_configs.add_options()("label_type", po::value<std::string>(&label_type)->default_value("uint"),
+                                        program_options_utils::LABEL_TYPE_DESCRIPTION);
++        optional_configs.add_options()("num_passes", po::value<uint32_t>(&num_passes)->default_value(1),
++                                       "Number of Vamana link passes (early passes use alpha=1.0)");
++        optional_configs.add_options()("pass_schedule", po::value<std::string>(&pass_schedule_str)->default_value(""),
++                                       "Comma-separated R:L:alpha pass schedule");
+ 
+         // Merge required and optional parameters
+         desc.add(required_configs).add(optional_configs);
+@@ -120,11 +128,51 @@ int main(int argc, char **argv)
+         size_t data_num, data_dim;
+         diskann::get_bin_metadata(data_path, data_num, data_dim);
+ 
++        std::vector<diskann::PassSpec> pass_schedule;
++        if (!pass_schedule_str.empty())
++        {
++            std::stringstream ss(pass_schedule_str);
++            std::string item;
++            while (std::getline(ss, item, ','))
++            {
++                if (item.empty())
++                    continue;
++                uint32_t pR = 0, pL = 0;
++                float pA = 0.0f;
++                char c1 = 0, c2 = 0;
++                std::istringstream iss(item);
++                if (!(iss >> pR >> c1 >> pL >> c2 >> pA) || c1 != ':' || c2 != ':' || !(iss >> std::ws).eof() ||
++                    pR == 0 || pL == 0 || pA <= 0.0f)
++                {
++                    std::cerr << "Error: invalid --pass_schedule entry '" << item << "', expected R:L:alpha"
++                              << std::endl;
++                    return -1;
++                }
++                pass_schedule.push_back({pR, pL, pA});
++                R = std::max(R, pR);
++                L = std::max(L, pL);
++            }
++            if (pass_schedule.empty())
++            {
++                std::cerr << "Error: --pass_schedule produced no passes" << std::endl;
++                return -1;
++            }
++        }
++        else if (num_passes > 1)
++        {
++            for (uint32_t pi = 0; pi < num_passes; pi++)
++            {
++                float pA = (pi + 1 == num_passes) ? alpha : 1.0f;
++                pass_schedule.push_back({R, L, pA});
++            }
++        }
++
+         auto index_build_params = diskann::IndexWriteParametersBuilder(L, R)
+                                       .with_filter_list_size(Lf)
+                                       .with_alpha(alpha)
+                                       .with_saturate_graph(false)
+                                       .with_num_threads(num_threads)
++                                      .with_pass_schedule(pass_schedule)
+                                       .build();
+ 
+         auto filter_params = diskann::IndexFilterParamsBuilder()
+diff --git a/include/aligned_file_reader.h b/include/aligned_file_reader.h
+index f39d5da..5bcdf7b 100644
+--- a/include/aligned_file_reader.h
++++ b/include/aligned_file_reader.h
+@@ -10,9 +10,13 @@
+ 
+ #ifndef _WINDOWS
+ #include <fcntl.h>
++#ifdef DISKANN_MEMORY_ONLY
++typedef void *IOContext;
++#else
+ #include <libaio.h>
+-#include <unistd.h>
+ typedef io_context_t IOContext;
++#endif
++#include <unistd.h>
+ #else
+ #include <Windows.h>
+ #include <minwinbase.h>
+diff --git a/include/distance.h b/include/distance.h
+index f3b1de2..7a3ec8b 100644
+--- a/include/distance.h
++++ b/include/distance.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "windows_customizations.h"
++#include <cstdint>
+ #include <cstring>
+ 
+ namespace diskann
+diff --git a/include/index.h b/include/index.h
+index b9bf4f3..1da0cd2 100644
+--- a/include/index.h
++++ b/include/index.h
+@@ -284,7 +284,7 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
+     void inter_insert(uint32_t n, std::vector<uint32_t> &pruned_list, InMemQueryScratch<T> *scratch);
+ 
+     // Acquire exclusive _update_lock before calling
+-    void link();
++    void link(bool compute_start = true);
+ 
+     // Acquire exclusive _tag_lock and _delete_lock before calling
+     int reserve_location();
+@@ -395,6 +395,8 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
+     uint32_t _indexingMaxC;
+     float _indexingAlpha;
+     uint32_t _indexingThreads;
++    std::vector<PassSpec> _pass_schedule;
++    bool _merge_existing_neighbors = false;
+ 
+     // Query scratch data structures
+     ConcurrentQueue<InMemQueryScratch<T> *> _query_scratch;
+diff --git a/include/math_utils.h b/include/math_utils.h
+index 83d189f..f151229 100644
+--- a/include/math_utils.h
++++ b/include/math_utils.h
+@@ -5,6 +5,55 @@
+ 
+ #include "common_includes.h"
+ #include "utils.h"
++#include <cmath>
++
++#ifdef USE_BUILTIN_CBLAS
++typedef int MKL_INT;
++enum CBLAS_ORDER
++{
++    CblasRowMajor = 101,
++    CblasColMajor = 102
++};
++enum CBLAS_TRANSPOSE
++{
++    CblasNoTrans = 111,
++    CblasTrans = 112
++};
++
++inline float cblas_snrm2(const MKL_INT N, const float *X, const MKL_INT incX)
++{
++    double sum = 0.0;
++    for (MKL_INT i = 0; i < N; i++)
++    {
++        double v = static_cast<double>(X[i * incX]);
++        sum += v * v;
++    }
++    return static_cast<float>(std::sqrt(sum));
++}
++
++inline void cblas_sgemm(const CBLAS_ORDER order, const CBLAS_TRANSPOSE TransA, const CBLAS_TRANSPOSE TransB,
++                        const MKL_INT M, const MKL_INT N, const MKL_INT K, const float alpha, const float *A,
++                        const MKL_INT lda, const float *B, const MKL_INT ldb, const float beta, float *C,
++                        const MKL_INT ldc)
++{
++    (void)order;
++    for (MKL_INT i = 0; i < M; i++)
++    {
++        for (MKL_INT j = 0; j < N; j++)
++        {
++            double sum = 0.0;
++            for (MKL_INT k = 0; k < K; k++)
++            {
++                float a = (TransA == CblasNoTrans) ? A[i * lda + k] : A[k * lda + i];
++                float b = (TransB == CblasNoTrans) ? B[k * ldb + j] : B[j * ldb + k];
++                sum += static_cast<double>(a) * static_cast<double>(b);
++            }
++            float prev = (beta == 0.0f) ? 0.0f : beta * C[i * ldc + j];
++            C[i * ldc + j] = static_cast<float>(static_cast<double>(alpha) * sum) + prev;
++        }
++    }
++}
++#endif
+ 
+ namespace math_utils
+ {
+diff --git a/include/parameters.h b/include/parameters.h
+index 0206814..dfb8254 100644
+--- a/include/parameters.h
++++ b/include/parameters.h
+@@ -5,6 +5,7 @@
+ #include <sstream>
+ #include <typeinfo>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "omp.h"
+ #include "defaults.h"
+@@ -12,6 +13,13 @@
+ namespace diskann
+ {
+ 
++struct PassSpec
++{
++    uint32_t R;
++    uint32_t L;
++    float alpha;
++};
++
+ class IndexWriteParameters
+ 
+ {
+@@ -23,13 +31,14 @@ class IndexWriteParameters
+     const float alpha;
+     const uint32_t num_threads;
+     const uint32_t filter_list_size; // Lf
++    const std::vector<PassSpec> pass_schedule;
+ 
+     IndexWriteParameters(const uint32_t search_list_size, const uint32_t max_degree, const bool saturate_graph,
+                          const uint32_t max_occlusion_size, const float alpha, const uint32_t num_threads,
+-                         const uint32_t filter_list_size)
++                         const uint32_t filter_list_size, const std::vector<PassSpec> &pass_schedule = {})
+         : search_list_size(search_list_size), max_degree(max_degree), saturate_graph(saturate_graph),
+           max_occlusion_size(max_occlusion_size), alpha(alpha), num_threads(num_threads),
+-          filter_list_size(filter_list_size)
++          filter_list_size(filter_list_size), pass_schedule(pass_schedule)
+     {
+     }
+ 
+@@ -91,16 +100,22 @@ class IndexWriteParametersBuilder
+         return *this;
+     }
+ 
++    IndexWriteParametersBuilder &with_pass_schedule(const std::vector<PassSpec> &pass_schedule)
++    {
++        _pass_schedule = pass_schedule;
++        return *this;
++    }
++
+     IndexWriteParameters build() const
+     {
+         return IndexWriteParameters(_search_list_size, _max_degree, _saturate_graph, _max_occlusion_size, _alpha,
+-                                    _num_threads, _filter_list_size);
++                                    _num_threads, _filter_list_size, _pass_schedule);
+     }
+ 
+     IndexWriteParametersBuilder(const IndexWriteParameters &wp)
+         : _search_list_size(wp.search_list_size), _max_degree(wp.max_degree),
+           _max_occlusion_size(wp.max_occlusion_size), _saturate_graph(wp.saturate_graph), _alpha(wp.alpha),
+-          _filter_list_size(wp.filter_list_size)
++          _filter_list_size(wp.filter_list_size), _pass_schedule(wp.pass_schedule)
+     {
+     }
+     IndexWriteParametersBuilder(const IndexWriteParametersBuilder &) = delete;
+@@ -114,6 +129,7 @@ class IndexWriteParametersBuilder
+     float _alpha{defaults::ALPHA};
+     uint32_t _num_threads{defaults::NUM_THREADS};
+     uint32_t _filter_list_size{defaults::FILTER_LIST_SIZE};
++    std::vector<PassSpec> _pass_schedule{};
+ };
+ 
+ } // namespace diskann
+diff --git a/include/scratch.h b/include/scratch.h
+index 2f43e33..d4a093b 100644
+--- a/include/scratch.h
++++ b/include/scratch.h
+@@ -73,6 +73,10 @@ template <typename T> class InMemQueryScratch : public AbstractScratch<T>
+     {
+         return *_inserted_into_pool_bs;
+     }
++    inline std::vector<uint32_t> &inserted_into_pool_bs_touched()
++    {
++        return _inserted_into_pool_bs_touched;
++    }
+     inline std::vector<uint32_t> &id_scratch()
+     {
+         return _id_scratch;
+@@ -120,6 +124,7 @@ template <typename T> class InMemQueryScratch : public AbstractScratch<T>
+     // in public headers to avoid making boost a dependency for clients
+     // of DiskANN.
+     boost::dynamic_bitset<> *_inserted_into_pool_bs;
++    std::vector<uint32_t> _inserted_into_pool_bs_touched;
+ 
+     // _id_scratch.size() must be > R*GRAPH_SLACK_FACTOR for iterate_to_fp
+     std::vector<uint32_t> _id_scratch;
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index cbca264..64bb7f2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -8,12 +8,20 @@ if(MSVC)
+     add_subdirectory(dll)
+ else()
+     #file(GLOB CPP_SOURCES *.cpp)
+-    set(CPP_SOURCES abstract_data_store.cpp ann_exception.cpp disk_utils.cpp 
+-        distance.cpp index.cpp in_mem_graph_store.cpp in_mem_data_store.cpp
+-        linux_aligned_file_reader.cpp math_utils.cpp natural_number_map.cpp
+-        in_mem_data_store.cpp in_mem_graph_store.cpp
+-        natural_number_set.cpp memory_mapper.cpp partition.cpp pq.cpp
+-        pq_flash_index.cpp scratch.cpp logger.cpp utils.cpp filter_utils.cpp index_factory.cpp abstract_index.cpp pq_l2_distance.cpp pq_data_store.cpp)
++    if (MEMORY_ONLY)
++        set(CPP_SOURCES abstract_data_store.cpp ann_exception.cpp
++            distance.cpp index.cpp in_mem_graph_store.cpp in_mem_data_store.cpp
++            math_utils.cpp natural_number_map.cpp
++            natural_number_set.cpp memory_mapper.cpp partition.cpp pq.cpp
++            scratch.cpp logger.cpp utils.cpp filter_utils.cpp index_factory.cpp abstract_index.cpp pq_l2_distance.cpp pq_data_store.cpp)
++    else()
++        set(CPP_SOURCES abstract_data_store.cpp ann_exception.cpp disk_utils.cpp
++            distance.cpp index.cpp in_mem_graph_store.cpp in_mem_data_store.cpp
++            linux_aligned_file_reader.cpp math_utils.cpp natural_number_map.cpp
++            in_mem_data_store.cpp in_mem_graph_store.cpp
++            natural_number_set.cpp memory_mapper.cpp partition.cpp pq.cpp
++            pq_flash_index.cpp scratch.cpp logger.cpp utils.cpp filter_utils.cpp index_factory.cpp abstract_index.cpp pq_l2_distance.cpp pq_data_store.cpp)
++    endif()
+     if (RESTAPI)
+         list(APPEND CPP_SOURCES restapi/search_wrapper.cpp restapi/server.cpp)
+     endif()
+diff --git a/src/index.cpp b/src/index.cpp
+index 4b38027..aed28a2 100644
+--- a/src/index.cpp
++++ b/src/index.cpp
+@@ -101,6 +101,7 @@ Index<T, TagT, LabelT>::Index(const IndexConfig &index_config, std::shared_ptr<A
+         _filterIndexingQueueSize = index_config.index_write_params->filter_list_size;
+         _indexingThreads = index_config.index_write_params->num_threads;
+         _saturate_graph = index_config.index_write_params->saturate_graph;
++        _pass_schedule = index_config.index_write_params->pass_schedule;
+ 
+         if (index_config.index_search_params != nullptr)
+         {
+@@ -813,6 +814,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
+     best_L_nodes.reserve(Lsize);
+     tsl::robin_set<uint32_t> &inserted_into_pool_rs = scratch->inserted_into_pool_rs();
+     boost::dynamic_bitset<> &inserted_into_pool_bs = scratch->inserted_into_pool_bs();
++    std::vector<uint32_t> &inserted_into_pool_bs_touched = scratch->inserted_into_pool_bs_touched();
+     std::vector<uint32_t> &id_scratch = scratch->id_scratch();
+     std::vector<float> &dist_scratch = scratch->dist_scratch();
+     assert(id_scratch.size() == 0);
+@@ -875,6 +877,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
+             if (fast_iterate)
+             {
+                 inserted_into_pool_bs[id] = 1;
++                inserted_into_pool_bs_touched.push_back(id);
+             }
+             else
+             {
+@@ -970,6 +973,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
+             if (fast_iterate)
+             {
+                 inserted_into_pool_bs[id] = 1;
++                inserted_into_pool_bs_touched.push_back(id);
+             }
+             else
+             {
+@@ -1057,6 +1061,28 @@ void Index<T, TagT, LabelT>::search_for_point_and_prune(int location, uint32_t L
+         }
+     }
+ 
++    if (_merge_existing_neighbors)
++    {
++        std::vector<uint32_t> existing_nbrs;
++        {
++            LockGuard guard(_locks[location]);
++            existing_nbrs = _graph_store->get_neighbours((location_t)location);
++        }
++        tsl::robin_set<uint32_t> in_pool;
++        in_pool.reserve(pool.size() + existing_nbrs.size());
++        for (const auto &nb : pool)
++            in_pool.insert(nb.id);
++        for (uint32_t nbr : existing_nbrs)
++        {
++            if (nbr != (uint32_t)location && in_pool.find(nbr) == in_pool.end())
++            {
++                float d = _data_store->get_distance((location_t)location, (location_t)nbr);
++                pool.emplace_back(Neighbor(nbr, d));
++                in_pool.insert(nbr);
++            }
++        }
++    }
++
+     if (pruned_list.size() > 0)
+     {
+         throw diskann::ANNException("ERROR: non-empty pruned_list passed", -1, __FUNCSIG__, __FILE__, __LINE__);
+@@ -1160,7 +1186,8 @@ void Index<T, TagT, LabelT>::occlude_list(const uint32_t location, std::vector<N
+                 }
+             }
+         }
+-        cur_alpha *= 1.2f;
++        float next_alpha = cur_alpha * 1.2f;
++        cur_alpha = (cur_alpha < alpha && next_alpha > alpha) ? alpha : next_alpha;
+     }
+ }
+ 
+@@ -1283,7 +1310,7 @@ void Index<T, TagT, LabelT>::inter_insert(uint32_t n, std::vector<uint32_t> &pru
+     inter_insert(n, pruned_list, _indexingRange, scratch);
+ }
+ 
+-template <typename T, typename TagT, typename LabelT> void Index<T, TagT, LabelT>::link()
++template <typename T, typename TagT, typename LabelT> void Index<T, TagT, LabelT>::link(bool compute_start)
+ {
+     uint32_t num_threads = _indexingThreads;
+     if (num_threads != 0)
+@@ -1305,11 +1332,14 @@ template <typename T, typename TagT, typename LabelT> void Index<T, TagT, LabelT
+         visit_order.emplace_back(frozen);
+     }
+ 
+-    // if there are frozen points, the first such one is set to be the _start
+-    if (_num_frozen_pts > 0)
+-        _start = (uint32_t)_max_points;
+-    else
+-        _start = calculate_entry_point();
++    if (compute_start)
++    {
++        // if there are frozen points, the first such one is set to be the _start
++        if (_num_frozen_pts > 0)
++            _start = (uint32_t)_max_points;
++        else
++            _start = calculate_entry_point();
++    }
+ 
+     diskann::Timer link_timer;
+ 
+@@ -1549,6 +1579,11 @@ void Index<T, TagT, LabelT>::build_with_data_populated(const std::vector<TagT> &
+     uint32_t num_threads_index = _indexingThreads;
+     uint32_t index_L = _indexingQueueSize;
+     uint32_t maxc = _indexingMaxC;
++    for (const auto &ps : _pass_schedule)
++    {
++        index_R = std::max(index_R, ps.R);
++        index_L = std::max(index_L, ps.L);
++    }
+ 
+     if (_query_scratch.size() == 0)
+     {
+@@ -1557,7 +1592,35 @@ void Index<T, TagT, LabelT>::build_with_data_populated(const std::vector<TagT> &
+     }
+ 
+     generate_frozen_point();
+-    link();
++    diskann::Timer build_timer;
++    if (_pass_schedule.empty())
++    {
++        link(true);
++    }
++    else
++    {
++        uint32_t orig_R = _indexingRange;
++        uint32_t orig_L = _indexingQueueSize;
++        float orig_alpha = _indexingAlpha;
++        for (size_t pi = 0; pi < _pass_schedule.size(); pi++)
++        {
++            const auto &ps = _pass_schedule[pi];
++            _indexingRange = ps.R;
++            _indexingQueueSize = ps.L;
++            _indexingAlpha = ps.alpha;
++            _merge_existing_neighbors = (pi > 0);
++            diskann::Timer pass_timer;
++            link(pi == 0);
++            diskann::cout << "Pass " << (pi + 1) << "/" << _pass_schedule.size() << " (R=" << ps.R << ", L=" << ps.L
++                          << ", alpha=" << ps.alpha << ") time: " << ((double)pass_timer.elapsed() / 1000000.0)
++                          << " seconds" << std::endl;
++        }
++        _merge_existing_neighbors = false;
++        _indexingRange = orig_R;
++        _indexingQueueSize = orig_L;
++        _indexingAlpha = orig_alpha;
++    }
++    diskann::cout << "Total build time: " << ((double)build_timer.elapsed() / 1000000.0) << " seconds" << std::endl;
+ 
+     size_t max = 0, min = SIZE_MAX, total = 0, cnt = 0;
+     for (size_t i = 0; i < _nd; i++)
+diff --git a/src/math_utils.cpp b/src/math_utils.cpp
+index 7481da8..a801ee1 100644
+--- a/src/math_utils.cpp
++++ b/src/math_utils.cpp
+@@ -4,7 +4,14 @@
+ #include <limits>
+ #include <malloc.h>
+ #include <math_utils.h>
++#if defined(USE_BUILTIN_CBLAS)
++// cblas_snrm2 and cblas_sgemm provided by math_utils.h
++#elif defined(USE_OPENBLAS)
++#include <cblas.h>
++typedef int MKL_INT;
++#else
+ #include <mkl.h>
++#endif
+ #include "logger.h"
+ #include "utils.h"
+ 
+diff --git a/src/pq.cpp b/src/pq.cpp
+index d2b545c..34efb2b 100644
+--- a/src/pq.cpp
++++ b/src/pq.cpp
+@@ -1,7 +1,14 @@
+ // Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT license.
+ 
++#if defined(USE_BUILTIN_CBLAS)
++#include "math_utils.h"
++#elif defined(USE_OPENBLAS)
++#include <cblas.h>
++typedef int MKL_INT;
++#else
+ #include "mkl.h"
++#endif
+ #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
+ #include "gperftools/malloc_extension.h"
+ #endif
+@@ -736,6 +743,13 @@ int generate_opq_pivots(const float *passed_train_data, size_t num_train, uint32
+ 
+         // compute the SVD of the correlation matrix to help determine the new
+         // rotation matrix
++#if defined(USE_OPENBLAS) || defined(USE_BUILTIN_CBLAS)
++        std::cerr << "OPQ SVD is not supported without Intel MKL." << std::endl;
++        exit(-1);
++        (void)singular_values;
++        (void)Umat;
++        (void)Vmat_T;
++#else
+         uint32_t errcode = (uint32_t)LAPACKE_sgesdd(LAPACK_ROW_MAJOR, 'A', (MKL_INT)dim, (MKL_INT)dim,
+                                                     correlation_matrix.get(), (MKL_INT)dim, singular_values.get(),
+                                                     Umat.get(), (MKL_INT)dim, Vmat_T.get(), (MKL_INT)dim);
+@@ -745,6 +759,7 @@ int generate_opq_pivots(const float *passed_train_data, size_t num_train, uint32
+             std::cout << "SVD failed to converge." << std::endl;
+             exit(-1);
+         }
++#endif
+ 
+         // compute the new rotation matrix from the singular vectors as R^T = U
+         // V^T
+diff --git a/src/scratch.cpp b/src/scratch.cpp
+index 1f8a34b..c0d458b 100644
+--- a/src/scratch.cpp
++++ b/src/scratch.cpp
+@@ -48,7 +48,14 @@ template <typename T> void InMemQueryScratch<T>::clear()
+     _occlude_factor.clear();
+ 
+     _inserted_into_pool_rs.clear();
+-    _inserted_into_pool_bs->reset();
++    if (!_inserted_into_pool_bs_touched.empty())
++    {
++        for (uint32_t id : _inserted_into_pool_bs_touched)
++        {
++            (*_inserted_into_pool_bs)[id] = 0;
++        }
++        _inserted_into_pool_bs_touched.clear();
++    }
+ 
+     _id_scratch.clear();
+     _dist_scratch.clear();
+@@ -67,6 +74,7 @@ template <typename T> void InMemQueryScratch<T>::resize_for_new_L(uint32_t new_l
+         _best_l_nodes.reserve(_L);
+ 
+         _inserted_into_pool_rs.reserve(20 * _L);
++        _inserted_into_pool_bs_touched.reserve(20 * _L);
+     }
+ }
+ 

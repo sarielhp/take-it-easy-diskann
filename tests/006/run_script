@@ -1,0 +1,440 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "csv"
+require "etc"
+require "fileutils"
+require "optparse"
+
+EXP_DIR = File.expand_path(__dir__)
+REPO_ROOT = File.expand_path("../..", EXP_DIR)
+PATCH_PATH = File.join(EXP_DIR, "parlayann.patch")
+RESULTS_DIR = File.join(EXP_DIR, "results")
+CSV_DIR = File.join(RESULTS_DIR, "csv")
+
+USER_NAME = ENV.fetch("USER", "sariel")
+WORK_ROOT = "/tmp/#{USER_NAME}/disk_ann/exp006"
+PARLAY_DIR = File.join(WORK_ROOT, "ParlayANN")
+DATA_ROOT = "/tmp/#{USER_NAME}/disk_ann/data"
+LOG_DIR = File.join(WORK_ROOT, "logs")
+
+GIST_URL = "ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz"
+T2I_BASE_URL = "https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin"
+T2I_QUERY_URL = "https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/query.public.100K.fbin"
+
+R64_1M_CASES = [
+  ["01_stock_c1",               %w[-R 64 -L 128 -alpha 1.2 -num_passes 1]],
+  ["02_stock_c2",               %w[-R 64 -L 128 -alpha 1.2 -num_passes 2]],
+  ["07_3p_8_24_64_fastL96",     %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,24:48:1.0,64:96:1.2]],
+  ["08_3p_8_24_64_fastL80",     %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,24:48:1.0,64:80:1.2]],
+  ["09_4p_8_16_32_64_fastL96",  %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.0,64:96:1.2]],
+  ["10_4p_8_16_32_64_fastL80",  %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.0,64:80:1.2]],
+  ["11_4p_alpha_ramp",          %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.1,64:128:1.2]],
+  ["12_4p_alpha_ramp_fastL96",  %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.1,64:96:1.2]]
+].freeze
+
+T2I_R48_CASES = [
+  ["02_stock_c2",                    %w[-R 48 -L 88 -alpha 1.2 -num_passes 2]],
+  ["08_4p_6_12_24_48",               %w[-R 48 -L 88 -alpha 1.2 -pass_schedule 6:12:1.0,12:24:1.0,24:48:1.0,48:88:1.2]],
+  ["09_4p_6_12_24_48_fastL64",       %w[-R 48 -L 88 -alpha 1.2 -pass_schedule 6:12:1.0,12:24:1.0,24:48:1.0,48:64:1.2]],
+  ["10_4p_6_12_24_48_alpha_ramp",    %w[-R 48 -L 88 -alpha 1.2 -pass_schedule 6:12:1.0,12:24:1.0,24:48:1.1,48:88:1.2]],
+  ["11_4p_6_12_24_48_ramp_fastL64",  %w[-R 48 -L 88 -alpha 1.2 -pass_schedule 6:12:1.0,12:24:1.0,24:48:1.1,48:64:1.2]]
+].freeze
+
+GIST_R64_CASES = [
+  ["02_stock_c2",               %w[-R 64 -L 128 -alpha 1.2 -num_passes 2]],
+  ["07_3p_8_24_64_fastL96",     %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,24:48:1.0,64:96:1.2]],
+  ["09_4p_8_16_32_64_fastL96",  %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.0,64:96:1.2]],
+  ["11_4p_alpha_ramp",          %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.1,64:128:1.2]],
+  ["12_4p_alpha_ramp_fastL96",  %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.1,64:96:1.2]],
+  ["13_3p_12_32_64_ramp",       %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 12:24:1.0,32:64:1.1,64:128:1.2]]
+].freeze
+
+DEEP10M_R64_CASES = [
+  ["01_stock_c1",               %w[-R 64 -L 128 -alpha 1.2 -num_passes 1]],
+  ["02_stock_c2",               %w[-R 64 -L 128 -alpha 1.2 -num_passes 2]],
+  ["04_2p_16_64",               %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 16:32:1.0,64:128:1.2]],
+  ["06_3p_8_24_64",             %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,24:48:1.0,64:128:1.2]],
+  ["07_3p_8_24_64_fastL96",     %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,24:48:1.0,64:96:1.2]],
+  ["08_4p_8_16_32_64",          %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.0,64:128:1.2]],
+  ["09_4p_8_16_32_64_fastL96",  %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.0,64:96:1.2]],
+  ["11_4p_alpha_ramp",          %w[-R 64 -L 128 -alpha 1.2 -pass_schedule 8:16:1.0,16:32:1.0,32:64:1.1,64:128:1.2]]
+].freeze
+
+SMOKE_CASES = [
+  ["01_stock_c1",             %w[-R 32 -L 64 -alpha 1.2 -num_passes 1]],
+  ["09_4p_4_8_16_32_fastL48", %w[-R 32 -L 64 -alpha 1.2 -pass_schedule 4:8:1.0,8:16:1.0,16:32:1.0,32:48:1.2]],
+  ["11_4p_alpha_ramp",        %w[-R 32 -L 64 -alpha 1.2 -pass_schedule 4:8:1.0,8:16:1.0,16:32:1.1,32:64:1.2]]
+].freeze
+
+def parse_options(argv)
+  opts = { smoke10k: false, no_commit: false, threads: nil }
+  OptionParser.new do |p|
+    p.on("--smoke10k", "Run quick 10K local sanity check") { opts[:smoke10k] = true }
+    p.on("--no-commit", "Skip git add/commit on results") { opts[:no_commit] = true }
+    p.on("--threads N", Integer, "Override thread count") { |v| opts[:threads] = v }
+  end.parse!(argv)
+  opts
+end
+
+def resolve_threads(opts)
+  return opts[:threads].to_s if opts[:threads]
+  return ENV["PARLAY_NUM_THREADS"] if ENV["PARLAY_NUM_THREADS"] && !ENV["PARLAY_NUM_THREADS"].empty?
+
+  Etc.nprocessors.to_s
+end
+
+def find_optional(candidates)
+  candidates.find { |p| File.exist?(p) }
+end
+
+def fbin_count(path)
+  File.open(path, "rb") { |f| f.read(4).unpack1("l<") }
+end
+
+def download_file(url, dst, range: nil)
+  return dst if File.exist?(dst) && File.size(dst).positive?
+
+  FileUtils.mkdir_p(File.dirname(dst))
+  part = "#{dst}.part"
+  cmd = ["curl", "-fL", "--retry", "3", "-o", part]
+  cmd.push("-r", range) if range
+  cmd << url
+  puts "Downloading #{url} -> #{dst}"
+  raise "Download failed: #{url}" unless system(*cmd)
+
+  File.rename(part, dst)
+  dst
+end
+
+def convert_fvecs_to_fbin(src, dst)
+  fsize = File.size(src)
+  dim = File.open(src, "rb") { |f| f.read(4).unpack1("l<") }
+  stride = 4 + dim * 4
+  raise "Invalid fvecs size: #{src}" unless (fsize % stride).zero?
+
+  n = fsize / stride
+  part = "#{dst}.part"
+  File.open(src, "rb") do |fin|
+    File.open(part, "wb") do |fout|
+      fout.write([n, dim].pack("l<2"))
+      copy_fvecs_records(fin, fout, dim)
+    end
+  end
+  File.rename(part, dst)
+end
+
+def copy_fvecs_records(fin, fout, dim)
+  vec_bytes = dim * 4
+  stride = 4 + vec_bytes
+  while (buf = fin.read(stride * 1024))
+    recs = buf.bytesize / stride
+    recs.times { |i| fout.write(buf.byteslice(i * stride + 4, vec_bytes)) }
+  end
+end
+
+def normalize_chunk(buf, dim)
+  floats = buf.unpack("e*")
+  out = Array.new(floats.length, 0.0)
+  (0...floats.length).step(dim) do |off|
+    sq = 0.0
+    dim.times { |j| sq += floats[off + j] * floats[off + j] }
+    inv = sq.positive? ? (1.0 / Math.sqrt(sq)) : 0.0
+    dim.times { |j| out[off + j] = floats[off + j] * inv }
+  end
+  out.pack("e*")
+end
+
+def crop_and_normalize_fbin(src, dst, count)
+  return dst if File.exist?(dst) && File.size(dst) > 8
+
+  part = "#{dst}.part"
+  File.open(src, "rb") do |fin|
+    n, dim = fin.read(8).unpack("l<2")
+    raise "Expected >= #{count} vectors in #{src}, got #{n}" if n < count
+    raise "Truncated file #{src}" if (File.size(src) - 8) < count * dim * 4
+
+    File.open(part, "wb") do |fout|
+      fout.write([count, dim].pack("l<2"))
+      stream_normalized_vectors(fin, fout, count, dim)
+    end
+  end
+  File.rename(part, dst)
+  dst
+end
+
+def stream_normalized_vectors(fin, fout, count, dim)
+  left = count
+  while left.positive?
+    batch = [left, 4096].min
+    buf = fin.read(batch * dim * 4)
+    raise "Unexpected EOF normalizing vectors" unless buf && buf.bytesize == batch * dim * 4
+
+    fout.write(normalize_chunk(buf, dim))
+    left -= batch
+  end
+end
+
+def ensure_gt(gt_bin, base, query, gt_out, env)
+  return gt_out if File.exist?(gt_out) && File.size(gt_out) > 8
+
+  puts "Computing GT -> #{gt_out}"
+  cmd = [
+    gt_bin, "-base_path", base, "-query_path", query,
+    "-data_type", "float", "-dist_func", "Euclidian", "-k", "100", "-gt_path", gt_out
+  ]
+  raise "compute_groundtruth failed for #{gt_out}" unless system(env, *cmd)
+
+  gt_out
+end
+
+def prepare_sift1m(gt_bin, env)
+  sdir = File.join(DATA_ROOT, "sift")
+  FileUtils.mkdir_p(sdir)
+  base = File.join(sdir, "base.1M.fbin")
+  query = File.join(sdir, "query.10K.fbin")
+  unless File.exist?(base)
+    src_b = find_optional([File.join(REPO_ROOT, "data/sift/base.fvecs"), "/home/data/nn/sift/base.fvecs"])
+    raise "Missing SIFT base.fvecs" unless src_b
+
+    convert_fvecs_to_fbin(src_b, base)
+  end
+  unless File.exist?(query)
+    src_q = find_optional([File.join(REPO_ROOT, "data/sift/query.fvecs"), "/home/data/nn/sift/query.fvecs"])
+    raise "Missing SIFT query.fvecs" unless src_q
+
+    convert_fvecs_to_fbin(src_q, query)
+  end
+  { name: "sift1m", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(sdir, "gt.1M.ibin"), env) }
+end
+
+def ensure_gist_extracted(gdir)
+  base_candidates = [
+    File.join(REPO_ROOT, "data/gist/gist_base.fvecs"),
+    "/home/data/nn/gist/gist_base.fvecs",
+    "/home/data/nn/gist/base.fvecs",
+    File.join(gdir, "gist/gist_base.fvecs")
+  ]
+  return if find_optional(base_candidates)
+
+  tgz = download_file(GIST_URL, File.join(gdir, "gist.tar.gz"))
+  puts "Extracting #{tgz} -> #{gdir}"
+  raise "tar extract failed for #{tgz}" unless system("tar", "-xzf", tgz, "-C", gdir)
+end
+
+def prepare_gist1m(gt_bin, env)
+  gdir = File.join(DATA_ROOT, "gist")
+  FileUtils.mkdir_p(gdir)
+  base = File.join(gdir, "base.1M.fbin")
+  query = File.join(gdir, "query.1K.fbin")
+  unless File.exist?(base) && File.exist?(query)
+    ensure_gist_extracted(gdir)
+    src_b = find_optional([File.join(REPO_ROOT, "data/gist/gist_base.fvecs"), "/home/data/nn/gist/gist_base.fvecs", "/home/data/nn/gist/base.fvecs", File.join(gdir, "gist/gist_base.fvecs")])
+    src_q = find_optional([File.join(REPO_ROOT, "data/gist/gist_query.fvecs"), "/home/data/nn/gist/gist_query.fvecs", "/home/data/nn/gist/query.fvecs", File.join(gdir, "gist/gist_query.fvecs")])
+    raise "Missing GIST fvecs files" unless src_b && src_q
+
+    convert_fvecs_to_fbin(src_b, base) unless File.exist?(base)
+    convert_fvecs_to_fbin(src_q, query) unless File.exist?(query)
+  end
+  { name: "gist1m", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(gdir, "gt.1M.ibin"), env) }
+end
+
+def prepare_t2i1m(gt_bin, env)
+  tdir = File.join(DATA_ROOT, "t2i")
+  FileUtils.mkdir_p(tdir)
+  base = File.join(tdir, "base.1M.norm.fbin")
+  query = File.join(tdir, "query.10K.norm.fbin")
+  unless File.exist?(base)
+    raw_b = find_optional([File.join(REPO_ROOT, "data/t2i/base.10M.fbin"), "/home/data/nn/t2i/base.10M.fbin", "/home/data/nn/text2image/base.10M.fbin", File.join(tdir, "base.1M.raw.fbin")])
+    raw_b ||= download_file(T2I_BASE_URL, File.join(tdir, "base.1M.raw.fbin"), range: "0-800000007")
+    crop_and_normalize_fbin(raw_b, base, 1_000_000)
+  end
+  unless File.exist?(query)
+    raw_q = find_optional([File.join(REPO_ROOT, "data/t2i/query.public.100K.fbin"), "/home/data/nn/t2i/query.public.100K.fbin", "/home/data/nn/text2image/query.public.100K.fbin", File.join(tdir, "query.10K.raw.fbin")])
+    raw_q ||= download_file(T2I_QUERY_URL, File.join(tdir, "query.10K.raw.fbin"), range: "0-8000007")
+    crop_and_normalize_fbin(raw_q, query, 10_000)
+  end
+  { name: "t2i1m_cos", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(tdir, "gt.1M.norm.ibin"), env) }
+end
+
+def prepare_deep10m(gt_bin, env)
+  candidates = [
+    File.join(REPO_ROOT, "data/deep1b/base.10M.fbin"),
+    "/home/data/nn/deep1b/base.10M.fbin",
+    File.join(DATA_ROOT, "deep1b/base.10M.fbin")
+  ]
+  base = candidates.find { |p| File.exist?(p) && fbin_count(p) >= 10_000_000 }
+  unless base
+    puts "SKIP deep10m (no 10M base.10M.fbin found)"
+    return nil
+  end
+
+  query = find_optional([
+    File.join(REPO_ROOT, "data/deep1b/query.public.10K.fbin"),
+    "/home/data/nn/deep1b/query.public.10K.fbin",
+    File.join(DATA_ROOT, "deep1b/query.public.10K.fbin")
+  ])
+  return nil unless query
+
+  { name: "deep10m", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(DATA_ROOT, "deep1b/gt.10M.ibin"), env) }
+end
+
+def prepare_parlayann(jobs)
+  local_parlay = "/tmp/#{USER_NAME}/disk_ann/ParlayANN"
+  if ENV["EXP006_PARLAY_BIN"] && File.executable?(ENV["EXP006_PARLAY_BIN"])
+    return [ENV["EXP006_PARLAY_BIN"], ENV.fetch("EXP006_GT_BIN", File.join(local_parlay, "data_tools/compute_groundtruth"))]
+  end
+
+  unless File.exist?(File.join(PARLAY_DIR, "algorithms/vamana/Makefile"))
+    FileUtils.mkdir_p(WORK_ROOT)
+    ok = system("git", "clone", "--depth", "1", "--recurse-submodules", "https://github.com/cmuparlay/ParlayANN.git", PARLAY_DIR)
+    raise "Failed to clone ParlayANN" unless ok
+  end
+
+  raise "Clean checkout failed" unless system("git", "-C", PARLAY_DIR, "checkout", "--", ".")
+  raise "Patch failed" unless system("git", "-C", PARLAY_DIR, "apply", PATCH_PATH)
+  raise "Build neighbors failed" unless system("make", "-j#{jobs}", "-C", File.join(PARLAY_DIR, "algorithms/vamana"))
+  raise "Build compute_groundtruth failed" unless system("make", "-j#{jobs}", "-C", File.join(PARLAY_DIR, "data_tools"), "compute_groundtruth")
+
+  [File.join(PARLAY_DIR, "algorithms/vamana/neighbors"), File.join(PARLAY_DIR, "data_tools/compute_groundtruth")]
+end
+
+def run_benchmark(nbr_bin, ds, reg_name, method_name, flags, env)
+  tag = "#{ds[:name]}_#{reg_name}_#{method_name}"
+  csv_path = File.join(CSV_DIR, "#{tag}.csv")
+  log_path = File.join(LOG_DIR, "#{tag}.log")
+  if File.exist?(csv_path) && File.size(csv_path).positive?
+    puts "SKIP #{tag}"
+    return
+  end
+
+  cmd = [
+    nbr_bin, *flags,
+    "-data_type", "float", "-dist_func", "Euclidian", "-k", "10",
+    "-base_path", ds[:base], "-query_path", ds[:query], "-gt_path", ds[:gt], "-res_path", csv_path
+  ]
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  puts "START #{tag} (PARLAY_NUM_THREADS=#{env['PARLAY_NUM_THREADS']})"
+  $stdout.flush
+  raise "Benchmark failed: #{tag} (see #{log_path})" unless system(env, *cmd, out: log_path, err: %i[child out])
+
+  dt = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+  puts format("DONE  %s in %.2fs", tag, dt)
+end
+
+def interp_metric(pts, target)
+  idx = pts.index { |p| p[:rec] >= target - 1e-6 }
+  return nil unless idx
+  return pts[idx] if idx.zero? || (pts[idx][:rec] - target).abs < 1e-6
+
+  a = pts[idx - 1]
+  b = pts[idx]
+  t = (target - a[:rec]) / (b[:rec] - a[:rec])
+  { rec: target, qps: a[:qps] + t * (b[:qps] - a[:qps]), cmps: a[:cmps] + t * (b[:cmps] - a[:cmps]) }
+end
+
+def parse_pass_times(log_path)
+  return "-" unless File.exist?(log_path)
+
+  times = File.read(log_path).scan(/Pass \d+\/\d+ \([^)]+\) time:\s*([\d.]+)/).flatten
+  return "-" if times.empty?
+
+  times.map { |t| format("%.1f", t.to_f) }.join("+")
+end
+
+def parse_summary_row(csv_path, prefix)
+  method = File.basename(csv_path, ".csv").delete_prefix(prefix)
+  log_path = File.join(LOG_DIR, "#{prefix}#{method}.log")
+  rows = CSV.read(csv_path).reject(&:empty?)
+  pts = rows[3..].map { |r| { rec: r[2].to_f, qps: r[3].to_f, cmps: r[4].to_f } }.sort_by { |p| p[:rec] }
+  {
+    method: method, build: rows[1][3].to_f, pass_times: parse_pass_times(log_path), avg_deg: rows[1][4].to_f,
+    p90: interp_metric(pts, 0.90), p95: interp_metric(pts, 0.95), p98: interp_metric(pts, 0.98), p99: interp_metric(pts, 0.99)
+  }
+end
+
+def pct_delta(val, base)
+  return "-" if val.nil? || base.nil? || base <= 0.0
+
+  format("%+.1f%%", ((val - base) / base) * 100.0)
+end
+
+def format_row_cols(row, b2_row)
+  q95 = row[:p95]&.fetch(:qps)
+  q99 = row[:p99]&.fetch(:qps)
+  [
+    "`#{row[:method]}`", format("%.2f", row[:build]), row[:pass_times], format("%.2f", row[:avg_deg]),
+    row[:p90] ? format("%.0f", row[:p90][:qps]) : "-", q95 ? format("%.0f", q95) : "-",
+    row[:p98] ? format("%.0f", row[:p98][:qps]) : "-", q99 ? format("%.0f", q99) : "-",
+    row[:p95] ? format("%.0f", row[:p95][:cmps]) : "-", row[:p99] ? format("%.0f", row[:p99][:cmps]) : "-",
+    pct_delta(row[:build], b2_row&.fetch(:build)),
+    pct_delta(q95, b2_row&.dig(:p95, :qps)),
+    pct_delta(q99, b2_row&.dig(:p99, :qps))
+  ]
+end
+
+def render_table(lines, ds_name, reg_name)
+  prefix = "#{ds_name}_#{reg_name}_"
+  rows = Dir.glob(File.join(CSV_DIR, "#{prefix}*.csv")).sort.map { |p| parse_summary_row(p, prefix) }
+  return if rows.empty?
+
+  b2 = rows.find { |r| r[:method] == "02_stock_c2" }
+  lines << "## #{ds_name.upcase} — `#{reg_name}`"
+  lines << ""
+  lines << "| Method | Build(s) | Pass(s) | AvgDeg | iQPS@90 | iQPS@95 | iQPS@98 | iQPS@99 | iCmp@95 | iCmp@99 | Build vs c2 | iQPS@95 vs c2 | iQPS@99 vs c2 |"
+  lines << "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+  rows.each { |r| lines << "| #{format_row_cols(r, b2).join(' | ')} |" }
+  lines << ""
+end
+
+def write_summary(threads, ds_names, regimes)
+  host = `hostname`.strip
+  lines = ["# Experiment `006` Results (`#{host}`, `PARLAY_NUM_THREADS=#{threads}`, linearly interpolated)", ""]
+  ds_names.each { |name| regimes.each { |reg| render_table(lines, name, reg) } }
+  out = File.join(RESULTS_DIR, "summary.md")
+  File.write(out, "#{lines.join("\n")}\n")
+  puts "Wrote #{out}"
+end
+
+def run_suite(nbr_bin, gt_bin, env, threads)
+  sift = prepare_sift1m(gt_bin, env)
+  t2i = prepare_t2i1m(gt_bin, env)
+  gist = prepare_gist1m(gt_bin, env)
+  deep10m = prepare_deep10m(gt_bin, env)
+
+  [sift, t2i].each do |ds|
+    R64_1M_CASES.each { |m, fl| run_benchmark(nbr_bin, ds, "r64_a12", m, fl, env) }
+  end
+  T2I_R48_CASES.each { |m, fl| run_benchmark(nbr_bin, t2i, "r48_a12", m, fl, env) }
+  GIST_R64_CASES.each { |m, fl| run_benchmark(nbr_bin, gist, "r64_a12", m, fl, env) }
+  DEEP10M_R64_CASES.each { |m, fl| run_benchmark(nbr_bin, deep10m, "r64_a12", m, fl, env) } if deep10m
+
+  ds_names = %w[sift1m t2i1m_cos gist1m]
+  ds_names << "deep10m" if deep10m
+  write_summary(threads, ds_names, %w[r64_a12 r48_a12])
+end
+
+def main
+  opts = parse_options(ARGV)
+  threads = resolve_threads(opts)
+  env = { "PARLAY_NUM_THREADS" => threads, "OMP_NUM_THREADS" => "1", "OPENBLAS_NUM_THREADS" => "1" }
+  FileUtils.mkdir_p(CSV_DIR)
+  FileUtils.mkdir_p(LOG_DIR)
+
+  nbr_bin, gt_bin = prepare_parlayann(threads)
+  if opts[:smoke10k]
+    sdir = "/tmp/#{USER_NAME}/disk_ann/sanity10k"
+    ds = { name: "sift10k", base: "#{sdir}/base.10K.fbin", query: "#{sdir}/query.1K.fbin", gt: "#{sdir}/gt.10K.ibin" }
+    SMOKE_CASES.each { |m, fl| run_benchmark(nbr_bin, ds, "smoke", m, fl, env) }
+    write_summary(threads, ["sift10k"], ["smoke"])
+  else
+    run_suite(nbr_bin, gt_bin, env, threads)
+  end
+
+  return if opts[:no_commit]
+
+  system("git", "-C", REPO_ROOT, "add", File.join(EXP_DIR, "results")) || raise("git add failed")
+  system("git", "-C", REPO_ROOT, "commit", "-m", "Add results for tests/006") || raise("git commit failed")
+end
+
+main
