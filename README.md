@@ -5,6 +5,7 @@ Codebase, upstream patches, reproducible benchmark scripts/CSVs, and paper PDF i
 ## Repository Layout
 
 - [`paper/main.pdf`](paper/main.pdf) — Paper PDF.
+- [`paper/exp020/`](paper/exp020/) — Follow-up schedule isolation and navigability v2 suite (`analyze_navigability_v2.cpp`, runner, and results).
 - [`tests/`](tests/) — Versioned C++ (`ParlayANN`, `microsoft/DiskANN`) and Rust (`DiskANN3`) experiment suites ([`001`](tests/001)–[`019`](tests/019)), each containing its exact patch, self-contained Ruby runner, and committed CSVs/summaries.
 - [`patches/`](patches/) — Standalone upstream patches for `microsoft/DiskANN` (`cpp_main` and Rust `main`); see [`patches/README.md`](patches/README.md).
 - [`src/`](src/), [`main/`](main/), [`test/`](test/) — Julia `DiskANN` prototype, screening scripts ([`scripts/`](scripts/)), and unit/smoke test suite ([`test/runtests.jl`](test/runtests.jl)).

@@ -1,0 +1,522 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'csv'
+require 'etc'
+require 'fileutils'
+require 'json'
+require 'optparse'
+
+EXP_DIR = File.expand_path(__dir__)
+REPO_ROOT = `git -C "#{EXP_DIR}" rev-parse --show-toplevel 2>/dev/null`.strip
+ROOT_DIR = REPO_ROOT.empty? ? File.expand_path('../..', EXP_DIR) : REPO_ROOT
+ANALYZER_SRC = File.join(EXP_DIR, 'analyze_navigability_v2.cpp')
+RESULTS_DIR = File.join(EXP_DIR, 'results')
+CSV_DIR = File.join(RESULTS_DIR, 'csv')
+NAV_DIR = File.join(RESULTS_DIR, 'nav')
+
+USER_NAME = ENV.fetch('USER', 'sariel')
+FALLBACK_TMP = ENV.fetch('TMPDIR') { File.join(File::SEPARATOR, 'tmp') }
+BASE_TMP = Dir.exist?('/home/tmp') ? '/home/tmp' : FALLBACK_TMP
+TMP_ROOT = ENV.fetch('DISKANN_TMP_ROOT') { File.join(BASE_TMP, USER_NAME, 'disk_ann') }
+WORK_ROOT = File.join(TMP_ROOT, 'exp020')
+DISKANN_DIR = File.join(WORK_ROOT, 'DiskANN')
+BUILD_DIR = File.join(DISKANN_DIR, 'build')
+ANALYZER_BIN = File.join(WORK_ROOT, 'analyze_navigability_v2')
+DATA_ROOT = File.join(TMP_ROOT, 'data')
+BIN_DIR = File.join(TMP_ROOT, 'bin')
+SYS_TMP_DIR = File.join(WORK_ROOT, 'tmp')
+LOG_DIR = File.join(WORK_ROOT, 'logs')
+IDX_DIR = File.join(WORK_ROOT, 'idx_tmp')
+RES_DIR = File.join(WORK_ROOT, 'res_tmp')
+
+GIST_URL = 'ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz'
+SIFT_URL = 'ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz'
+T2I_BASE_URL = 'https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin'
+T2I_QUERY_URL = 'https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/query.public.100K.fbin'
+
+SEARCH_LS = %w[10 12 15 20 25 30 40 50 60 75 90 110 130 160 200 250 320 400 500 650 800].freeze
+
+MAIN_METHODS = [
+  ['03_stock_c3_L96',            %w[-R 64 -L 96 --alpha 1.2 --num_passes 3 --seed 1]],
+  ['13_3p_rebudget_L160',        %w[-R 64 -L 160 --alpha 1.2 --pass_schedule 12:24:1.0,32:64:1.1,64:160:1.2 --seed 1]],
+  ['20_stock_c1_L224',           %w[-R 64 -L 224 --alpha 1.2 --num_passes 1 --seed 1]],
+  ['21_2p_rebudget_L160',        %w[-R 64 -L 160 --alpha 1.2 --pass_schedule 32:64:1.0,64:160:1.2 --seed 1]],
+  ['22_3p_rebudget_noramp_L160', %w[-R 64 -L 160 --alpha 1.2 --pass_schedule 12:24:1.0,32:64:1.0,64:160:1.2 --seed 1]]
+].freeze
+
+SMOKE_METHODS = [
+  ['03_stock_c3_L48',            %w[-R 32 -L 48 --alpha 1.2 --num_passes 3 --seed 1]],
+  ['13_3p_rebudget_L80',         %w[-R 32 -L 80 --alpha 1.2 --pass_schedule 8:16:1.0,16:32:1.1,32:80:1.2 --seed 1]],
+  ['20_stock_c1_L112',           %w[-R 32 -L 112 --alpha 1.2 --num_passes 1 --seed 1]],
+  ['21_2p_rebudget_L80',         %w[-R 32 -L 80 --alpha 1.2 --pass_schedule 16:32:1.0,32:80:1.2 --seed 1]],
+  ['22_3p_rebudget_noramp_L80',  %w[-R 32 -L 80 --alpha 1.2 --pass_schedule 8:16:1.0,16:32:1.0,32:80:1.2 --seed 1]]
+].freeze
+
+NAV_METHODS = %w[03_stock_c3_L96 13_3p_rebudget_L160 03_stock_c3_L48 13_3p_rebudget_L80].freeze
+SIFT_BASE_METHODS = %w[03_stock_c3_L96 13_3p_rebudget_L160].freeze
+TARGET_RECALLS = [0.90, 0.95, 0.98, 0.99].freeze
+SEARCH_LINE_RE = /^\s*(\d+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*$/
+TOTAL_BUILD_TIME_RE = /Total build time:\s*([\d.]+)/
+LINK_TIME_RE = /Link time:\s*([\d.]+)/
+AVG_DEG_RE = /Index built with degree:\s*max:\d+\s+avg:([\d.]+)/
+
+def parse_options(argv)
+  opts = {
+    smoke10k: false, no_commit: false, skip_nav: false, only_nav: false,
+    all_sift: false, threads: nil, datasets: %w[t2i1m_cos gist1m sift1m]
+  }
+  OptionParser.new do |p|
+    p.on('--smoke10k', 'Run quick 10K local sanity check') { opts[:smoke10k] = true }
+    p.on('--no-commit', 'Skip git add/commit on results') { opts[:no_commit] = true }
+    p.on('--skip-nav', 'Skip upgraded navigability v2 audit') { opts[:skip_nav] = true }
+    p.on('--only-nav', 'Run only build + navigability v2 audit (skip search sweep)') { opts[:only_nav] = true }
+    p.on('--all-sift', 'Run all 5 ablation schedules on SIFT1M as well') { opts[:all_sift] = true }
+    p.on('--threads N', Integer, 'Override thread count') { |v| opts[:threads] = v }
+    p.on('--datasets LIST', 'Comma-separated datasets (t2i1m_cos,gist1m,sift1m)') { |v| opts[:datasets] = v.split(',') }
+  end.parse!(argv)
+  opts
+end
+
+def resolve_threads(opts)
+  return opts[:threads].to_s if opts[:threads]
+
+  env_threads = ENV.fetch('PARLAY_NUM_THREADS', nil)
+  return env_threads if env_threads && !env_threads.empty?
+
+  Etc.nprocessors.to_s
+end
+
+def find_optional(candidates)
+  candidates.compact.find { |p| File.exist?(p) }
+end
+
+def find_patch_path
+  cands = [
+    File.join(EXP_DIR, 'diskann.patch'),
+    File.join(ROOT_DIR, 'tests/019/diskann.patch'),
+    File.join(ROOT_DIR, 'tests/016/diskann.patch'),
+    File.join(ROOT_DIR, 'tests/015/diskann.patch')
+  ]
+  find_optional(cands) || raise("Could not locate diskann.patch in #{cands.join(', ')}")
+end
+
+def run_checked!(env, *cmd)
+  raise "Command failed: #{cmd.join(' ')}" unless system(env, *cmd)
+end
+
+def fbin_count(path)
+  File.open(path, 'rb') { |f| f.read(4).unpack1('l<') }
+end
+
+def download_file(url, dst, range: nil)
+  return dst if File.exist?(dst) && File.size(dst).positive?
+
+  FileUtils.mkdir_p(File.dirname(dst))
+  part = "#{dst}.part"
+  cmd = ['curl', '-fL', '--retry', '3', '-o', part]
+  cmd.push('-r', range) if range
+  cmd << url
+  puts "Downloading #{url} -> #{dst}"
+  run_checked!({}, *cmd)
+  File.rename(part, dst)
+  dst
+end
+
+def copy_fvecs_records(fin, fout, dim)
+  vec_bytes = dim * 4
+  stride = 4 + vec_bytes
+  while (buf = fin.read(stride * 1024))
+    (buf.bytesize / stride).times { |i| fout.write(buf.byteslice((i * stride) + 4, vec_bytes)) }
+  end
+end
+
+def convert_fvecs_to_fbin(src, dst)
+  fsize = File.size(src)
+  dim = fbin_count(src)
+  stride = 4 + (dim * 4)
+  raise "Invalid fvecs size: #{src}" unless (fsize % stride).zero?
+
+  part = "#{dst}.part"
+  File.open(src, 'rb') do |fin|
+    File.open(part, 'wb') do |fout|
+      fout.write([fsize / stride, dim].pack('l<2'))
+      copy_fvecs_records(fin, fout, dim)
+    end
+  end
+  File.rename(part, dst)
+end
+
+def normalize_chunk(buf, dim)
+  floats = buf.unpack('e*')
+  out = Array.new(floats.length, 0.0)
+  (0...floats.length).step(dim) do |off|
+    sq = 0.0
+    dim.times { |j| sq += floats[off + j] * floats[off + j] }
+    inv = sq.positive? ? (1.0 / Math.sqrt(sq)) : 0.0
+    dim.times { |j| out[off + j] = floats[off + j] * inv }
+  end
+  out.pack('e*')
+end
+
+def stream_normalized_vectors(fin, fout, count, dim)
+  left = count
+  while left.positive?
+    batch = [left, 4096].min
+    buf = fin.read(batch * dim * 4)
+    raise 'Unexpected EOF normalizing vectors' unless buf && buf.bytesize == batch * dim * 4
+
+    fout.write(normalize_chunk(buf, dim))
+    left -= batch
+  end
+end
+
+def crop_and_normalize_fbin(src, dst, count)
+  return dst if File.exist?(dst) && File.size(dst) > 8
+
+  part = "#{dst}.part"
+  File.open(src, 'rb') do |fin|
+    n, dim = fin.read(8).unpack('l<2')
+    raise "Expected >= #{count} vectors in #{src}, got #{n}" if n < count
+    raise "Truncated file #{src}" if (File.size(src) - 8) < count * dim * 4
+
+    File.open(part, 'wb') do |fout|
+      fout.write([count, dim].pack('l<2'))
+      stream_normalized_vectors(fin, fout, count, dim)
+    end
+  end
+  File.rename(part, dst)
+  dst
+end
+
+def ensure_gt(gt_bin, base, query, gt_out, env)
+  return gt_out if File.exist?(gt_out) && File.size(gt_out) > 8
+  raise "Missing GT #{gt_out} and no compute_groundtruth binary" unless gt_bin && File.executable?(gt_bin)
+
+  puts "Computing GT -> #{gt_out}"
+  cmd = [
+    gt_bin, '-base_path', base, '-query_path', query,
+    '-data_type', 'float', '-dist_func', 'Euclidian', '-k', '100', '-gt_path', gt_out
+  ]
+  run_checked!(env, *cmd)
+  gt_out
+end
+
+def prepare_fvecs_1m(sub, url, base_rel, query_rel, env, gt_bin)
+  dir = File.join(DATA_ROOT, sub)
+  FileUtils.mkdir_p(dir)
+  base = File.join(dir, 'base.1M.fbin')
+  query = File.join(dir, query_rel[:out])
+  unless File.exist?(base) && File.exist?(query)
+    b_cands = [File.join(ROOT_DIR, 'data', sub, base_rel), "/home/data/nn/#{sub}/#{base_rel}", File.join(dir, sub, base_rel)]
+    unless find_optional(b_cands)
+      tgz = download_file(url, File.join(dir, "#{sub}.tar.gz"))
+      run_checked!({}, 'tar', '-xzf', tgz, '-C', dir)
+    end
+    src_b = find_optional(b_cands) || raise("Missing #{sub} base fvecs")
+    q_cands = [
+      File.join(ROOT_DIR, 'data', sub, query_rel[:in]),
+      "/home/data/nn/#{sub}/#{query_rel[:in]}",
+      File.join(dir, sub, query_rel[:in])
+    ]
+    src_q = find_optional(q_cands) || raise("Missing #{sub} query fvecs")
+    convert_fvecs_to_fbin(src_b, base) unless File.exist?(base)
+    convert_fvecs_to_fbin(src_q, query) unless File.exist?(query)
+  end
+  { name: "#{sub}1m", base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(dir, 'gt.1M.ibin'), env) }
+end
+
+def prepare_t2i1m(gt_bin, env)
+  tdir = File.join(DATA_ROOT, 't2i')
+  FileUtils.mkdir_p(tdir)
+  base = File.join(tdir, 'base.1M.norm.fbin')
+  query = File.join(tdir, 'query.10K.norm.fbin')
+  unless File.exist?(base)
+    b_cands = [
+      File.join(ROOT_DIR, 'data/t2i/base.10M.fbin'),
+      '/home/data/nn/t2i/base.10M.fbin',
+      '/home/data/nn/text2image/base.10M.fbin',
+      File.join(tdir, 'base.1M.raw.fbin')
+    ]
+    raw_b = find_optional(b_cands) || download_file(T2I_BASE_URL, File.join(tdir, 'base.1M.raw.fbin'), range: '0-800000007')
+    crop_and_normalize_fbin(raw_b, base, 1_000_000)
+  end
+  unless File.exist?(query)
+    q_cands = [
+      File.join(ROOT_DIR, 'data/t2i/query.public.100K.fbin'),
+      '/home/data/nn/t2i/query.public.100K.fbin',
+      '/home/data/nn/text2image/query.public.100K.fbin',
+      File.join(tdir, 'query.10K.raw.fbin')
+    ]
+    raw_q = find_optional(q_cands) || download_file(T2I_QUERY_URL, File.join(tdir, 'query.10K.raw.fbin'), range: '0-8000007')
+    crop_and_normalize_fbin(raw_q, query, 10_000)
+  end
+  { name: 't2i1m_cos', base: base, query: query, gt: ensure_gt(gt_bin, base, query, File.join(tdir, 'gt.1M.norm.ibin'), env) }
+end
+
+def prepare_dataset(name, gt_bin, env)
+  return prepare_t2i1m(gt_bin, env) if name == 't2i1m_cos'
+
+  if name == 'gist1m'
+    return prepare_fvecs_1m('gist', GIST_URL, 'gist_base.fvecs', { in: 'gist_query.fvecs', out: 'query.1K.fbin' }, env, gt_bin)
+  end
+  if name == 'sift1m'
+    return prepare_fvecs_1m('sift', SIFT_URL, 'sift_base.fvecs', { in: 'sift_query.fvecs', out: 'query.10K.fbin' }, env, gt_bin)
+  end
+
+  raise "Unknown dataset: #{name}"
+end
+
+def seed_diskann_clone(env)
+  return if File.exist?(File.join(DISKANN_DIR, 'CMakeLists.txt'))
+
+  FileUtils.mkdir_p(WORK_ROOT)
+  cached_dirs = [
+    File.join(TMP_ROOT, 'exp019/DiskANN'),
+    File.join(TMP_ROOT, 'exp016/DiskANN'),
+    File.join(TMP_ROOT, 'exp015/DiskANN'),
+    File.join(TMP_ROOT, 'DiskANN')
+  ]
+  cached = find_optional(cached_dirs)
+  if cached
+    FileUtils.cp_r(cached, DISKANN_DIR)
+    FileUtils.rm_rf(BUILD_DIR)
+    return
+  end
+  run_checked!(env, 'git', 'clone', '--branch', 'cpp_main', '--depth', '1', 'https://github.com/microsoft/DiskANN.git', DISKANN_DIR)
+end
+
+def prepare_binaries(jobs, env)
+  seed_diskann_clone(env)
+  patch_path = find_patch_path
+  run_checked!(env, 'git', '-C', DISKANN_DIR, 'checkout', '--', '.')
+  run_checked!(env, 'git', '-C', DISKANN_DIR, 'apply', patch_path)
+  run_checked!(env, 'cmake', '-S', DISKANN_DIR, '-B', BUILD_DIR, '-DCMAKE_BUILD_TYPE=Release', '-DMEMORY_ONLY=ON')
+  run_checked!(env, 'make', "-j#{jobs}", '-C', BUILD_DIR, 'build_memory_index', 'search_memory_index')
+  run_checked!(env, 'g++', '-O3', '-march=native', '-fopenmp', '-std=c++17', ANALYZER_SRC, '-o', ANALYZER_BIN)
+
+  {
+    build: File.join(BUILD_DIR, 'apps/build_memory_index'),
+    search: File.join(BUILD_DIR, 'apps/search_memory_index'),
+    analyzer: ANALYZER_BIN
+  }
+end
+
+def parse_search_points(search_log)
+  pts = File.readlines(search_log).filter_map do |line|
+    m = line.match(SEARCH_LINE_RE)
+    m ? [m[1].to_i, m[6].to_f / 100.0, m[2].to_f, m[3].to_f] : nil
+  end
+  raise "No search metrics parsed from #{search_log}" if pts.empty?
+
+  pts
+end
+
+def write_standard_csv(csv_path, build_s, avg_deg, pts)
+  CSV.open(csv_path, 'w') do |csv|
+    csv << %w[GRAPH Parameters Size Build_time Avg_degree]
+    csv << ['DiskANN', 'Vamana', 0, format('%.3f', build_s), format('%.4f', avg_deg)]
+    csv << %w[L Target_recall Actual_recall QPS Average_Cmps]
+    pts.each { |l_val, rec, qps, cmps| csv << [l_val, rec, format('%.6f', rec), format('%.2f', qps), format('%.2f', cmps)] }
+  end
+end
+
+def run_search_step(bins, dataset, tag, idx_prefix, build_log, csv_path, env)
+  threads = env.fetch('PARLAY_NUM_THREADS')
+  btext = File.read(build_log)
+  build_s = (btext[TOTAL_BUILD_TIME_RE, 1] || btext[LINK_TIME_RE, 1])&.to_f
+  avg_deg = btext[AVG_DEG_RE, 1]&.to_f
+  raise "Missing build metrics in #{build_log}" unless build_s && avg_deg
+
+  search_log = File.join(LOG_DIR, "#{tag}.search.log")
+  scmd = [
+    bins[:search], '--data_type', 'float', '--dist_fn', 'l2',
+    '--index_path_prefix', idx_prefix, '--query_file', dataset[:query], '--gt_file', dataset[:gt],
+    '--result_path', File.join(RES_DIR, tag), '-K', '10', '-T', threads, '-L', *SEARCH_LS
+  ]
+  raise "Search failed: #{tag}" unless system(env, *scmd, out: search_log, err: %i[child out])
+
+  write_standard_csv(csv_path, build_s, avg_deg, parse_search_points(search_log))
+  Dir.glob(File.join(RES_DIR, "#{tag}_*")).each { |p| FileUtils.rm_f(p) }
+  build_s
+end
+
+def run_nav_step(bins, dataset, nav_tag, idx_prefix, env, opts)
+  nav_json = File.join(NAV_DIR, "#{nav_tag}.json")
+  nav_csv = File.join(NAV_DIR, "#{nav_tag}.csv")
+  nav_log = File.join(LOG_DIR, "#{nav_tag}.nav.log")
+  threads = env.fetch('PARLAY_NUM_THREADS')
+  pairs = opts[:smoke10k] ? '10000' : '100000'
+  targets = opts[:smoke10k] ? '2000' : '10000'
+  acmd = [
+    bins[:analyzer], '--graph', idx_prefix, '--base', dataset[:base], '--query', dataset[:query],
+    '--gt', dataset[:gt], '--out_json', nav_json, '--out_csv', nav_csv,
+    '--alpha', '1.2', '--pairs', pairs, '--targets', targets, '--mono_max_exp', '2000', '--threads', threads
+  ]
+  raise "Nav analysis failed: #{nav_tag}" unless system(env, *acmd, out: nav_log, err: %i[child out])
+end
+
+def method_selected_for_run?(ds_name, method_name, opts)
+  return false if opts[:only_nav] && !NAV_METHODS.include?(method_name)
+  return true unless ds_name == 'sift1m' && !opts[:all_sift]
+
+  SIFT_BASE_METHODS.include?(method_name)
+end
+
+def outputs_done?(csv_path, nav_json, nav_csv, need_search, need_nav)
+  search_done = !need_search || (File.exist?(csv_path) && File.size(csv_path).positive?)
+  nav_done = !need_nav || (File.exist?(nav_json) && File.exist?(nav_csv))
+  search_done && nav_done
+end
+
+def run_benchmark(bins, dataset, reg_name, method_name, flags, env, opts)
+  return unless method_selected_for_run?(dataset[:name], method_name, opts)
+
+  tag = "#{dataset[:name]}_#{reg_name}_#{method_name}"
+  nav_tag = "#{dataset[:name]}_#{method_name}"
+  csv_path = File.join(CSV_DIR, "#{tag}.csv")
+  nav_json = File.join(NAV_DIR, "#{nav_tag}.json")
+  nav_csv = File.join(NAV_DIR, "#{nav_tag}.csv")
+  need_search = !opts[:only_nav]
+  need_nav = !opts[:skip_nav] && NAV_METHODS.include?(method_name)
+  return puts("SKIP #{tag}") if outputs_done?(csv_path, nav_json, nav_csv, need_search, need_nav)
+
+  idx_prefix = File.join(IDX_DIR, tag)
+  build_log = File.join(LOG_DIR, "#{tag}.build.log")
+  threads = env.fetch('PARLAY_NUM_THREADS')
+  bcmd = [
+    bins[:build], '--data_type', 'float', '--dist_fn', 'l2',
+    '--data_path', dataset[:base], '--index_path_prefix', idx_prefix, '-T', threads, *flags
+  ]
+  puts "START #{tag} (threads=#{threads})"
+  $stdout.flush
+  raise "Build failed: #{tag}" unless system(env, *bcmd, out: build_log, err: %i[child out])
+
+  begin
+    build_s = need_search ? run_search_step(bins, dataset, tag, idx_prefix, build_log, csv_path, env) : 0.0
+    run_nav_step(bins, dataset, nav_tag, idx_prefix, env, opts) if need_nav
+    puts "DONE  #{tag} (build #{format('%.2f', build_s)}s)"
+  ensure
+    Dir.glob("#{idx_prefix}*").each { |p| FileUtils.rm_f(p) }
+  end
+end
+
+def interp_metric(pts, target)
+  idx = pts.index { |p| p[:rec] >= target - 1e-6 }
+  return nil unless idx
+  return pts[idx] if idx.zero? || (pts[idx][:rec] - target).abs < 1e-6
+
+  a = pts[idx - 1]
+  b = pts[idx]
+  t = (target - a[:rec]) / (b[:rec] - a[:rec])
+  { rec: target, qps: a[:qps] + (t * (b[:qps] - a[:qps])), cmps: a[:cmps] + (t * (b[:cmps] - a[:cmps])) }
+end
+
+def fmt_metric(point, key)
+  point ? format('%.0f', point[key]) : '-'
+end
+
+def format_ablation_row(path, prefix)
+  rows = CSV.read(path).reject(&:empty?)
+  pts = rows[3..].map { |r| { rec: r[2].to_f, qps: r[3].to_f, cmps: r[4].to_f } }.sort_by { |x| x[:rec] }
+  p90, p95, p98, p99 = TARGET_RECALLS.map { |t| interp_metric(pts, t) }
+  vals = [
+    "`#{File.basename(path, '.csv').delete_prefix(prefix)}`",
+    format('%.2f', rows[1][3].to_f), format('%.2f', rows[1][4].to_f),
+    fmt_metric(p90, :qps), fmt_metric(p95, :qps), fmt_metric(p98, :qps), fmt_metric(p99, :qps),
+    fmt_metric(p95, :cmps), fmt_metric(p99, :cmps)
+  ]
+  "| #{vals.join(' | ')} |"
+end
+
+def append_nav_section(lines, ds_names)
+  lines << '## Part B: Navigability v2 ($p^*$ $\\alpha$-Shortcuts \\& Certified Monotone Reachability)' << ''
+  nav_cols = [
+    'Dataset', 'Method', 'Pair $\\alpha_{sq}$%', '$L{=}400$ $q\\text{-}\\alpha_{sq}$%',
+    '$L{=}400$ $p^*\\text{-}\\alpha_{sq}$%', '$L{=}400$ $p^*\\text{-}\\alpha_{L2}$%',
+    'MonoBF R@1%', 'Exhausted%', 'Capped%'
+  ]
+  lines << "| #{nav_cols.join(' | ')} |"
+  lines << '|---|---|---:|---:|---:|---:|---:|---:|---:|'
+  ds_names.each do |ds|
+    NAV_METHODS.each do |m|
+      jp = File.join(NAV_DIR, "#{ds}_#{m}.json")
+      cp = File.join(NAV_DIR, "#{ds}_#{m}.csv")
+      next unless File.exist?(jp) && File.exist?(cp)
+
+      j = JSON.parse(File.read(jp))
+      row400 = CSV.read(cp, headers: true).find { |r| r['mode'] == 'standard' && r['L'].to_i == 400 }
+      next unless row400
+
+      vals = [
+        "`#{ds}`", "`#{m}`", format('%.1f', j['pair_alpha_sq_pct']),
+        format('%.1f', row400['exp_alpha_sq_pct'].to_f),
+        format('%.1f', row400['exp_pstar_alpha_sq_pct'].to_f),
+        format('%.1f', row400['exp_pstar_alpha_l2_pct'].to_f),
+        format('%.2f', j['mono_bf_r1_pct']), format('%.2f', j['mono_bf_exhausted_pct']), format('%.2f', j['mono_bf_capped_pct'])
+      ]
+      lines << "| #{vals.join(' | ')} |"
+    end
+  end
+  lines << ''
+end
+
+def write_summary(threads, ds_names, reg_name)
+  host = `hostname`.strip
+  lines = ["# Experiment `020` Results — Schedule Ablation & Navigability v2 (`#{host}`, `threads=#{threads}`)", '']
+  lines << '## Part A: Schedule Ablation (`R=64`, `alpha=1.2`, `seed=1`)' << ''
+  ds_names.each do |ds|
+    prefix = "#{ds}_#{reg_name}_"
+    files = Dir.glob(File.join(CSV_DIR, "#{prefix}*.csv"))
+    next if files.empty?
+
+    lines << "### #{ds.upcase}" << ''
+    lines << '| Method | Build(s) | AvgDeg | iQPS@90 | iQPS@95 | iQPS@98 | iQPS@99 | iCmp@95 | iCmp@99 |'
+    lines << '|---|---:|---:|---:|---:|---:|---:|---:|---:|'
+    files.each { |p| lines << format_ablation_row(p, prefix) }
+    lines << ''
+  end
+  append_nav_section(lines, ds_names)
+  File.write(File.join(RESULTS_DIR, 'summary.md'), "#{lines.join("\n")}\n")
+end
+
+def resolve_smoke_dataset
+  sdir = File.join(TMP_ROOT, 'sanity10k')
+  ds = { name: 'sift10k', base: "#{sdir}/base.10K.fbin", query: "#{sdir}/query.1K.fbin", gt: "#{sdir}/gt.10K.ibin" }
+  return ds if File.exist?(ds[:base]) && File.exist?(ds[:query]) && File.exist?(ds[:gt])
+
+  raise "Missing smoke10k files in #{sdir}"
+end
+
+def main
+  opts = parse_options(ARGV)
+  threads = resolve_threads(opts)
+  env = { 'PARLAY_NUM_THREADS' => threads, 'OMP_NUM_THREADS' => threads, 'OPENBLAS_NUM_THREADS' => '1', 'TMPDIR' => SYS_TMP_DIR }
+  [CSV_DIR, NAV_DIR, LOG_DIR, IDX_DIR, RES_DIR, BIN_DIR, SYS_TMP_DIR].each { |d| FileUtils.mkdir_p(d) }
+  bins = prepare_binaries(threads, env)
+  gt_cands = [
+    ENV.fetch('EXP020_GT_BIN', nil),
+    File.join(BIN_DIR, 'compute_groundtruth'),
+    File.join(TMP_ROOT, 'ParlayANN/data_tools/compute_groundtruth')
+  ]
+  gt_bin = find_optional(gt_cands)
+
+  if opts[:smoke10k]
+    ds = resolve_smoke_dataset
+    SMOKE_METHODS.each { |m, fl| run_benchmark(bins, ds, 'smoke', m, fl, env, opts) }
+    write_summary(threads, ['sift10k'], 'smoke')
+  else
+    dss = opts[:datasets].map { |name| prepare_dataset(name, gt_bin, env) }
+    dss.each do |ds|
+      MAIN_METHODS.each { |m, fl| run_benchmark(bins, ds, 'r64_a12', m, fl, env, opts) }
+      write_summary(threads, dss.map { |d| d[:name] }, 'r64_a12')
+    end
+  end
+
+  return if opts[:no_commit]
+
+  run_checked!({}, 'git', '-C', ROOT_DIR, 'add', File.join(EXP_DIR, 'results'))
+  run_checked!({}, 'git', '-C', ROOT_DIR, 'commit', '-m', 'Add experiment 020 ablation and navigability v2 results')
+end
+
+main
